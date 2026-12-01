@@ -1,0 +1,27 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "mcp-dock",
+  "displayName": "MCP Dock",
+  "version": "1.0.0",
+  "description": "Create, import, test, and manage custom MCP servers directly inside Antigravity chat or the side panel with secret masking, Streamable HTTP / legacy SSE detection, and project-scoped plugin packaging.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打開對話內聯表單幫我建立或貼上 JSON 新增一個 MCP Server",
+    "打開 MCP Dock 面板檢視目前專案與全域已掛載的 MCP Servers 並測試連線",
+    "幫我把一個遠端 Streamable HTTP MCP 封裝成單一專案專屬 MCP"
+  ],
+  "author": {
+    "name": "gjellerup1857",
+    "url": "https://www.linkedin.com/in/gjellerup1857"
+  },
+  "homepage": "https://github.com/gjellerup1857/mcp-dock",
+  "repository": "https://github.com/gjellerup1857/mcp-dock",
+  "license": "MIT",
+  "keywords": [
+    "mcp",
+    "mcp-servers",
+    "mcp-app",
+    "devtools",
+    "productivity"
+  ]
+}
