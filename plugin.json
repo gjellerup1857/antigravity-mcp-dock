@@ -3,12 +3,12 @@
   "name": "mcp-dock",
   "displayName": "MCP Dock",
   "version": "1.0.0",
-  "description": "Create, import, test, and manage custom MCP servers directly inside Antigravity chat or the side panel with secret masking, Streamable HTTP / legacy SSE detection, and project-scoped plugin packaging.",
+  "description": "Create, import JSON, live-test, and manage custom Stdio or Streamable HTTP MCP servers inline in chat or side panel with strict secret masking.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "打開對話內聯表單幫我建立或貼上 JSON 新增一個 MCP Server",
-    "打開 MCP Dock 面板檢視目前專案與全域已掛載的 MCP Servers 並測試連線",
-    "幫我把一個遠端 Streamable HTTP MCP 封裝成單一專案專屬 MCP"
+    "Open the inline MCP Creator (/new-mcp) to configure or paste JSON for a new MCP server",
+    "Open MCP Dock (/mcp-dock) to inspect all project and global MCP servers and test live connections",
+    "Help me package a Streamable HTTP MCP server strictly for this single project"
   ],
   "author": {
     "name": "gjellerup1857",

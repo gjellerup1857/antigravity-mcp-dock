@@ -198,6 +198,22 @@ export function maskSensitiveArgs(args) {
       out.push(maskSecretUrl(str));
       continue;
     }
+    // Redact bare high-entropy token/API-key positional args (e.g. sk-..., ghp_..., AQ.Ab8RN6...)
+    if (
+      !str.startsWith("-") &&
+      !str.includes("/") &&
+      !str.includes("\\") &&
+      !str.startsWith("@") &&
+      (/^(?:sk|pk|ghp|gho|glpat|sbp|AIza|xox[baprs]|AQ\.)[A-Za-z0-9._-]{14,}$/.test(str) ||
+        (str.length >= 28 &&
+          /^[A-Za-z0-9._~+/-]+=*$/.test(str) &&
+          /[A-Z]/.test(str) &&
+          /[a-z]/.test(str) &&
+          /[0-9]/.test(str)))
+    ) {
+      out.push("••••••");
+      continue;
+    }
     out.push(str);
   }
   return out;

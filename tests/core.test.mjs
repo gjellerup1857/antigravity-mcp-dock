@@ -51,13 +51,17 @@ test("validateServerName blocks path traversal and maskers strictly redact secre
     "sk-live-secret-999",
     "--token=ghp_1234567890",
     "Bearer super_secret_jwt",
+    "AQ.Ab8RN6KEUBnk1bNhjba3jEMVydXnh4N4YDRtt44fc3FbjDV",
     "--db",
     "./app.db",
+    "@modelcontextprotocol/server-sqlite",
   ]);
   assert.equal(maskedArgs[1], "••••••");
   assert.equal(maskedArgs[2], "--token=••••••");
   assert.equal(maskedArgs[3], "Bearer ••••••");
-  assert.equal(maskedArgs[5], "./app.db");
+  assert.equal(maskedArgs[4], "••••••");
+  assert.equal(maskedArgs[6], "./app.db");
+  assert.equal(maskedArgs[7], "@modelcontextprotocol/server-sqlite");
 
   const sanitized = sanitizeServerEntry("demo", {
     serverUrl: "https://api.example.com/mcp?key=xyz",
