@@ -4,15 +4,20 @@
 [![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D18-339933.svg)](https://nodejs.org/)
 [![Platform: macOS | Windows | Linux](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-6e56cf.svg)](#安裝方式-installation)
 
-> **跨平台、零執行期依賴的 Antigravity 原生 MCP App 外掛** — 讓你在對話視窗內直接建立或貼上 JSON 匯入自訂 MCP Server（`/new-mcp`）、一鍵實測 Stdio／Streamable HTTP 真實連線與工具探索、自動偵測不支援的 `httpUrl` 與舊版 `/sse`，並透過嚴格密鑰脫敏在三大作用範圍之間彈性管理（`/mcp-dock`）。
+> **Go from a raw MCP JSON snippet to a live-verified, project-isolated Antigravity MCP server in under 30 seconds — with API keys guaranteed never to enter LLM chat history.**
 >
-> **A cross-platform, zero-runtime-dependency native MCP App plugin for Google Antigravity** to create, paste-import JSON, live-test (Stdio & Streamable HTTP), and scope custom MCP servers directly inside chat (`/new-mcp`) or the side panel (`/mcp-dock`) — with strict zero-leak secret masking.
+> **30 秒內把任何 MCP JSON 片段轉成通過真實連線驗證、單專案隔離的 Antigravity MCP 伺服器**——私密 API Key 全程隔離於 UI 層（0 模型外洩風險），落盤前實測連線並自動攔截不相容的 `httpUrl` 與舊版 `/sse`。
 
 ---
 
-## 為什麼需要 MCP Dock？Why MCP Dock?
+## Before vs. After MCP Dock
 
-Antigravity 原生 Customizations 僅提供預置商店清單，無法直接在對話視窗填表或貼上 `mcpServers` JSON 建立自訂 MCP，也無法在落盤前驗證指令／URL 是否連通。**MCP Dock** 一次解決「對話建表 ＋ JSON 智慧匯入 ＋ 真實連線探測 ＋ 密鑰零外洩 ＋ 單專案隔離封裝」五大痛點：
+| Workflow | Before (Manual JSON Editing) | After (With MCP Dock) |
+| :--- | :--- | :--- |
+| **Adding Custom MCP Servers** | Hand-editing `~/.gemini/config/mcp_config.json`; guessing whether legacy `httpUrl` or `/sse` is supported until Antigravity fails to load. | Type `/new-mcp` in chat to fill a guided form or paste any `mcpServers` JSON; auto-detects unsupported `httpUrl`/`/sse` with 1-click `mcp-remote` conversion. |
+| **Verifying Connectivity** | Restarting sessions blindly to find out if a command path, auth header, or endpoint actually works. | Built-in **Live Connection Probe** runs real Stdio `initialize` → `tools/list` (5.5s bounded timeout) or Streamable HTTP checks before saving. |
+| **Protecting API Keys** | Asking the AI to edit configs exposes secrets directly inside conversation transcripts and model context. | Credentials travel exclusively via `visibility: ["app"]` RPCs directly to disk and are automatically masked in all UI views — **never entering LLM context**. |
+| **Scoping to One Project** | Dumping project-specific MCP servers into global config, bloating tool lists in every unrelated chat. | One-click packaging into validated per-project plugins (`.agents/plugins/md-mcp-<name>/`), project config, or global config. |
 
 ![MCP Dock Workflow — Inline Builder, Live Connection Probe, Strict Secret Masking & 3 Scopes](./assets/screenshots/01-hero-workflow.png)
 
@@ -47,10 +52,14 @@ Antigravity 原生 Customizations 僅提供預置商店清單，無法直接在�
 
 ---
 
-## 系統需求 Requirements
+## 相容性與系統需求 Compatibility & Requirements
 
-- **Google Antigravity**（支援 MCP Apps 與外掛系統之桌面版或 CLI）
-- **Node.js ≥ 18.0.0**（macOS / Windows / Linux 皆支援）
+| Host / Platform | Support | Available Capabilities |
+| :--- | :---: | :--- |
+| **Antigravity Desktop App (2.0+)** | ✅ Full | Inline MCP Builder & JSON Importer (`/new-mcp`), Side Panel (`aux_pane`), Left Sidebar (`global`), live probing & zero-leak secret isolation |
+| **Antigravity IDE** | ✅ Full | Inline Chat Cards (`/new-mcp`), Side Panel (`/mcp-dock`), live connection probing & project plugin packaging |
+| **Antigravity CLI (`agy`)** | ✅ Supported | Generated per-project plugins (`.agents/plugins/md-mcp-*`) & `mcp_config.json` configs pass `agy plugin validate` and run natively across CLI sessions (interactive builder UI requires Desktop/IDE) |
+| **Operating Systems** | ✅ Cross-Platform | **macOS**, **Windows**, and **Linux** (requires **Node.js ≥ 18.0.0**, zero external runtime dependencies) |
 
 ---
 
