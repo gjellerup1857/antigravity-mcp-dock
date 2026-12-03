@@ -68,7 +68,7 @@
 ### 方式一：透過 Antigravity CLI 直接從 GitHub 安裝（推薦）
 
 ```bash
-agy plugin install https://github.com/gjellerup1857/mcp-dock
+agy plugin install https://github.com/gjellerup1857/antigravity-mcp-dock
 ```
 
 ### 方式二：下載本倉庫執行跨平台一鍵安裝腳本（免 npm）
@@ -88,8 +88,8 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 ### 方式三：從原始碼自行建置與測試（開發者）
 
 ```bash
-git clone https://github.com/gjellerup1857/mcp-dock.git
-cd mcp-dock
+git clone https://github.com/gjellerup1857/antigravity-mcp-dock.git
+cd antigravity-mcp-dock
 npm install
 npm run build
 npm test
@@ -104,9 +104,9 @@ agy plugin validate .
 
 | Plugin | Focus | Install Command |
 | :--- | :--- | :--- |
-| **[Skill Dock](https://github.com/gjellerup1857/skill-dock)** | Per-project Skills, Rules, Agents & MCP library manager + Skill Mixer | `agy plugin install https://github.com/gjellerup1857/skill-dock` |
-| **[Agent Dock](https://github.com/gjellerup1857/agent-dock)** | Inline `/new-agent` builder, live Subagent Radar (`/save-agent`), and `@rules:agent-` mention bridge | `agy plugin install https://github.com/gjellerup1857/agent-dock` |
-| **[MCP Dock](https://github.com/gjellerup1857/mcp-dock)** | Inline `/new-mcp` builder & JSON importer, live Stdio/HTTP connection probe, and 3-scope MCP manager | `agy plugin install https://github.com/gjellerup1857/mcp-dock` |
+| **[Skill Dock](https://github.com/gjellerup1857/antigravity-skill-dock)** | Per-project Skills, Rules, Agents & MCP library manager + Skill Mixer | `agy plugin install https://github.com/gjellerup1857/antigravity-skill-dock` |
+| **[Agent Dock](https://github.com/gjellerup1857/antigravity-agent-dock)** | Inline `/new-agent` builder, live Subagent Radar (`/save-agent`), and `@rules:agent-` mention bridge | `agy plugin install https://github.com/gjellerup1857/antigravity-agent-dock` |
+| **[MCP Dock](https://github.com/gjellerup1857/antigravity-mcp-dock)** | Inline `/new-mcp` builder & JSON importer, live Stdio/HTTP connection probe, and 3-scope MCP manager | `agy plugin install https://github.com/gjellerup1857/antigravity-mcp-dock` |
 
 ---
 
