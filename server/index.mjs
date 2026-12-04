@@ -79,7 +79,7 @@ async function main() {
   const manager = new McpDockManager({ dataDir });
 
   const server = new McpServer(
-    { name: "mcp-dock", version: "1.0.0" },
+    { name: "mcp-dock", version: "1.0.1" },
     { capabilities: { resources: {}, tools: {} } }
   );
 
@@ -165,6 +165,12 @@ async function main() {
       inputSchema: {
         workspace: z.string().optional().describe("Optional absolute workspace path."),
       },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       _meta: {
         ui: { resourceUri: PANEL_URI },
         "com.google.antigravity/ui": {
@@ -208,6 +214,12 @@ async function main() {
         prefillEnvKeys: z.array(z.string()).optional().describe("Suggested env variable names (keys only)."),
         prefillHeaderKeys: z.array(z.string()).optional().describe("Suggested HTTP header names (keys only)."),
         prefillScope: z.enum(["project-plugin", "project-config", "global"]).optional(),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
       },
       _meta: {
         ui: { resourceUri: INLINE_URI },
@@ -256,6 +268,12 @@ async function main() {
       title: "Get MCP Dock State",
       description: "Refresh sanitized MCP servers across all scopes and recent workspaces.",
       inputSchema: { workspace: z.string().optional() },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       _meta: APP_ONLY,
     },
     async (args = {}) => {
@@ -295,6 +313,12 @@ async function main() {
         disabledTools: z.array(z.string()).optional(),
         eagerTools: z.array(z.string()).optional(),
       },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       _meta: APP_ONLY,
     },
     async (args) => {
@@ -318,6 +342,12 @@ async function main() {
       inputSchema: {
         rawJson: z.string(),
         fallbackName: z.string().optional(),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
       },
       _meta: APP_ONLY,
     },
@@ -360,6 +390,12 @@ async function main() {
         workspace: z.string().optional(),
         fallbackName: z.string().optional(),
       },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       _meta: APP_ONLY,
     },
     async (args) => {
@@ -387,6 +423,12 @@ async function main() {
         pluginName: z.string().optional(),
         disabled: z.boolean(),
       },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       _meta: APP_ONLY,
     },
     async (args) => {
@@ -412,6 +454,12 @@ async function main() {
         scope: z.enum(["project-plugin", "project-config", "global"]),
         workspace: z.string().optional(),
         pluginName: z.string().optional(),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
       },
       _meta: APP_ONLY,
     },
@@ -440,6 +488,12 @@ async function main() {
         workspace: z.string().optional(),
         pluginName: z.string().optional(),
         removeSource: z.boolean().optional(),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
       },
       _meta: APP_ONLY,
     },
@@ -476,6 +530,12 @@ async function main() {
         keepExistingUrl: z.boolean().optional(),
         envUpdates: z.array(kvUpdateSchema).optional(),
         headerUpdates: z.array(kvUpdateSchema).optional(),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
       },
       _meta: APP_ONLY,
     },

@@ -1,6 +1,6 @@
 {
   "name": "mcp-dock",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Cross-platform Antigravity MCP App plugin for creating, importing, live-testing, and scoping MCP servers directly in chat or the side panel.",
   "type": "module",
   "license": "MIT",

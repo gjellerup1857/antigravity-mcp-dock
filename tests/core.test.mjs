@@ -359,3 +359,68 @@ test("Bundled zero-dependency dist/server.mjs passes real MCP Stdio JSON-RPC han
     fs.rmSync(sb.root, { recursive: true, force: true });
   }
 });
+
+test("MCP server tools/list exposes all 4 standard annotations on every tool", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "md-ann-test-"));
+  const child = spawn(process.execPath, [path.join(PLUGIN_ROOT, "dist", "server.mjs"), `--data-dir=${tmpDir}`], {
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let buf = "";
+  const pending = new Map();
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    buf += chunk;
+    const lines = buf.split("\n");
+    buf = lines.pop() || "";
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      const msg = JSON.parse(line);
+      if (msg.id && pending.has(msg.id)) {
+        pending.get(msg.id)(msg);
+        pending.delete(msg.id);
+      }
+    }
+  });
+  const rpc = (id, method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`RPC timeout: ${method}`)), 8000);
+      pending.set(id, (msg) => {
+        clearTimeout(timer);
+        resolve(msg);
+      });
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    });
+
+  try {
+    const init = await rpc(1, "initialize", {
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      clientInfo: { name: "test", version: "1.0.0" },
+    });
+    assert.equal(init.result?.serverInfo?.name, "mcp-dock");
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+
+    const listRes = await rpc(2, "tools/list", {});
+    const tools = listRes.result?.tools || [];
+    assert.equal(tools.length, 10);
+    for (const t of tools) {
+      assert.ok(t.annotations, `Missing annotations on ${t.name}`);
+      for (const k of ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"]) {
+        assert.equal(typeof t.annotations[k], "boolean", `Expected boolean ${k} on ${t.name}`);
+      }
+      assert.equal(
+        t.annotations.openWorldHint,
+        t.name === "md_test_connection",
+        `Unexpected openWorldHint on ${t.name}`
+      );
+    }
+    const byName = new Map(tools.map((t) => [t.name, t]));
+    assert.equal(byName.get("open_mcp_dock").annotations.readOnlyHint, true);
+    assert.equal(byName.get("open_mcp_creator").annotations.readOnlyHint, true);
+    assert.equal(byName.get("md_delete_server").annotations.destructiveHint, true);
+    assert.equal(byName.get("md_migrate_scope").annotations.destructiveHint, true);
+  } finally {
+    child.kill();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
