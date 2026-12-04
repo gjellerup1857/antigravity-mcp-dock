@@ -419,6 +419,46 @@ test("MCP server tools/list exposes all 4 standard annotations on every tool", a
     assert.equal(byName.get("open_mcp_creator").annotations.readOnlyHint, true);
     assert.equal(byName.get("md_delete_server").annotations.destructiveHint, true);
     assert.equal(byName.get("md_migrate_scope").annotations.destructiveHint, true);
+
+    // Exercise remaining app-only RPC tools in isolated sandbox workspace
+    const sb = makeSandbox();
+    try {
+      const stateRes = await rpc(3, "tools/call", {
+        name: "md_get_state",
+        arguments: { workspace: sb.workspace },
+      });
+      assert.equal(stateRes.result?.structuredContent?.ok, true);
+
+      const sampleJson = JSON.stringify({
+        mcpServers: {
+          "rpc-import-demo": { command: "node", args: ["-v"] },
+        },
+      });
+      const previewRes = await rpc(4, "tools/call", {
+        name: "md_preview_json",
+        arguments: { rawJson: sampleJson },
+      });
+      assert.equal(previewRes.result?.structuredContent?.count, 1);
+
+      const importRes = await rpc(5, "tools/call", {
+        name: "md_import_json",
+        arguments: { rawJson: sampleJson, scope: "project-config", workspace: sb.workspace },
+      });
+      assert.equal(importRes.result?.structuredContent?.importedCount, 1);
+
+      const toggleRes = await rpc(6, "tools/call", {
+        name: "md_toggle_disabled",
+        arguments: {
+          name: "rpc-import-demo",
+          scope: "project-config",
+          workspace: sb.workspace,
+          disabled: true,
+        },
+      });
+      assert.equal(toggleRes.result?.structuredContent?.ok, true);
+    } finally {
+      fs.rmSync(sb.root, { recursive: true, force: true });
+    }
   } finally {
     child.kill();
     fs.rmSync(tmpDir, { recursive: true, force: true });
