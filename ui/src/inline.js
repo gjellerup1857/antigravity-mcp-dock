@@ -14,6 +14,7 @@ import {
   createEmptyForm,
   createTranslator,
   escapeHtml,
+  renderConfigIssuesHtml,
   renderMcpFormHtml,
   renderProbeResultHtml,
   syncFormDom,
@@ -29,6 +30,7 @@ const state = {
   tab: "form", // "form" | "json"
   workspace: "",
   templates: [],
+  configIssues: [],
   form: createEmptyForm(false),
   jsonText: "",
   jsonScope: "global",
@@ -57,6 +59,7 @@ function applyBootstrap(sc) {
   if (!sc || sc.ok === false) return;
   state.loaded = true;
   state.workspace = sc.workspace || "";
+  state.configIssues = sc.serversData?.configIssues || [];
   if (sc.meta?.templates) state.templates = sc.meta.templates;
   if (sc.initialTab === "json" || sc.initialTab === "form") state.tab = sc.initialTab;
   const defaultScope = state.workspace ? "project-plugin" : "global";
@@ -80,10 +83,10 @@ function applyBootstrap(sc) {
   }
 }
 
-async function callServer(name, args = {}) {
+async function callServer(name, args = {}, { allowLogicalFail = false } = {}) {
   const res = await app.callServerTool({ name, arguments: args });
   const sc = res?.structuredContent;
-  if (res?.isError || sc?.ok === false) {
+  if (res?.isError || (!allowLogicalFail && sc?.ok === false)) {
     throw new Error(sc?.error || res?.content?.[0]?.text || `Tool ${name} failed`);
   }
   return sc;
@@ -103,7 +106,7 @@ async function handleProbe() {
   render();
   try {
     const payload = buildSavePayloadFromForm(state.form, state.workspace);
-    const res = await callServer("md_test_connection", payload);
+    const res = await callServer("md_test_connection", payload, { allowLogicalFail: true });
     state.probeResult = res;
   } catch (e) {
     state.probeResult = { ok: false, error: e.message, elapsedMs: 0 };
@@ -252,6 +255,7 @@ function render() {
     </header>
 
     <main class="content">
+      ${renderConfigIssuesHtml(state.configIssues, t)}
       ${savedHtml}
       ${
         state.tab === "form"

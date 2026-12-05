@@ -8,9 +8,12 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   McpDockManager,
+  SLUG_NAME_RE,
+  buildProjectPluginId,
   maskSecretUrl,
   maskSensitiveArgs,
   parseMcpJsonInput,
+  readJsonStrict,
   sanitizeServerEntry,
   validateServerName,
 } from "../server/core.mjs";
@@ -173,7 +176,9 @@ test("CRUD across project-plugin, project-config, and global preserves secrets a
     });
     assert.equal(migrated.scope, "project-plugin");
     assert.equal(JSON.parse(fs.readFileSync(gPath, "utf8")).mcpServers["secret-api"], undefined);
-    const plugDir = path.join(sb.workspace, ".agents", "plugins", "md-mcp-secret-api");
+    const expectedPluginId = buildProjectPluginId("secret-api");
+    assert.equal(migrated.pluginName, expectedPluginId);
+    const plugDir = path.join(sb.workspace, ".agents", "plugins", expectedPluginId);
     assert.equal(fs.existsSync(path.join(plugDir, "plugin.json")), true);
     assert.equal(
       JSON.parse(fs.readFileSync(path.join(plugDir, "mcp_config.json"), "utf8")).mcpServers["secret-api"].env
@@ -215,7 +220,7 @@ test("CRUD across project-plugin, project-config, and global preserves secrets a
         workspace: sb.workspace,
         pluginName: "sd-mcp-other",
       });
-    }, /Refusing to delete/);
+    }, /Refusing to modify non-MCP-Dock plugin/);
   } finally {
     fs.rmSync(sb.root, { recursive: true, force: true });
   }
@@ -226,21 +231,69 @@ test("Real live connection probes succeed for both Stdio (dist/server.mjs) and S
   assert.equal(fs.existsSync(serverBundle), true, "dist/server.mjs must be built first");
 
   const sb = makeSandbox();
-  // Start real local HTTP server to test 200 JSON and 401 authRequired
+  let sawDeleteSession = false;
+  // Start real local HTTP server implementing full Streamable HTTP MCP handshake & 401 authRequired
   const httpSrv = http.createServer((req, res) => {
     if (req.url === "/auth-only") {
-      res.writeHead(401, { "Content-Type": "application/json" });
+      res.writeHead(401, {
+        "Content-Type": "application/json",
+        "WWW-Authenticate": 'Bearer realm="mcp"',
+      });
       res.end(JSON.stringify({ error: "unauthorized" }));
       return;
     }
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        result: { serverInfo: { name: "local-http-mcp", version: "2.0.0" } },
-      })
-    );
+    if (req.method === "DELETE") {
+      if (req.headers["mcp-session-id"] === "sess-42") sawDeleteSession = true;
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    let body = "";
+    req.on("data", (c) => (body += c.toString("utf8")));
+    req.on("end", () => {
+      const rpc = JSON.parse(body || "{}");
+      if (rpc.method === "initialize") {
+        res.writeHead(200, {
+          "Content-Type": "application/json",
+          "Mcp-Session-Id": "sess-42",
+        });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              protocolVersion: "2025-03-26",
+              capabilities: { tools: {} },
+              serverInfo: { name: "local-http-mcp", version: "2.0.0" },
+            },
+          })
+        );
+        return;
+      }
+      if (rpc.method === "notifications/initialized") {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      if (rpc.method === "tools/list") {
+        if (req.headers["mcp-session-id"] !== "sess-42") {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "missing session" }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: { tools: [{ name: "ping_tool", description: "Ping" }] },
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
   });
 
   await new Promise((r) => httpSrv.listen(0, "127.0.0.1", r));
@@ -254,26 +307,38 @@ test("Real live connection probes succeed for both Stdio (dist/server.mjs) and S
       args: [serverBundle, `--data-dir=${sb.dataDir}`],
     });
     assert.equal(stdioProbe.ok, true);
+    assert.equal(stdioProbe.status, "connected");
+    assert.equal(stdioProbe.handshakeOk, true);
+    assert.equal(stdioProbe.toolsVerified, true);
     assert.equal(stdioProbe.serverInfo?.name, "mcp-dock");
     assert.ok(stdioProbe.toolCount >= 8);
     assert.ok(stdioProbe.tools.includes("open_mcp_creator"));
 
-    // 2. Real Streamable HTTP 200 probe
+    // 2. Real Streamable HTTP 200 full handshake + Mcp-Session-Id + tools/list probe
     const httpOk = await sb.manager.testConnection({
       transport: "http",
       serverUrl: `http://127.0.0.1:${port}/mcp`,
     });
     assert.equal(httpOk.ok, true);
+    assert.equal(httpOk.status, "connected");
+    assert.equal(httpOk.handshakeOk, true);
+    assert.equal(httpOk.toolsVerified, true);
     assert.equal(httpOk.httpStatus, 200);
     assert.equal(httpOk.serverInfo?.name, "local-http-mcp");
+    assert.equal(httpOk.toolCount, 1);
+    assert.deepEqual(httpOk.tools, ["ping_tool"]);
+    assert.equal(sawDeleteSession, true);
 
-    // 3. Real Streamable HTTP 401 auth-required probe
+    // 3. Real Streamable HTTP 401 auth-required probe: reachable=true, authRequired=true, ok=false
     const httpAuth = await sb.manager.testConnection({
       transport: "http",
       serverUrl: `http://127.0.0.1:${port}/auth-only`,
     });
-    assert.equal(httpAuth.ok, true);
+    assert.equal(httpAuth.ok, false);
+    assert.equal(httpAuth.status, "auth_required");
+    assert.equal(httpAuth.reachable, true);
     assert.equal(httpAuth.authRequired, true);
+    assert.equal(httpAuth.handshakeOk, false);
     assert.equal(httpAuth.httpStatus, 401);
   } finally {
     httpSrv.close();
@@ -462,5 +527,465 @@ test("MCP server tools/list exposes all 4 standard annotations on every tool", a
   } finally {
     child.kill();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ──────────────────────────────────────────────────────────────
+// Regression Tests for F05, F06, and F07
+// ──────────────────────────────────────────────────────────────
+
+test("F05: Corrupted JSON, unreadable files, and concurrent external writes never overwrite original configs", () => {
+  const sb = makeSandbox();
+  try {
+    const gPath = sb.manager.getGlobalConfigPath();
+    fs.mkdirSync(path.dirname(gPath), { recursive: true });
+
+    // 1. Truncated JSON in global config must be preserved + backed up + reported in configIssues
+    const truncated = '{\n  "$schema": "https://example.com/s.json",\n  "mcpServers": {\n    "keepme": { "command": "node" }\n';
+    fs.writeFileSync(gPath, truncated, "utf8");
+
+    assert.equal(readJsonStrict(gPath).status, "invalid_json");
+    assert.throws(
+      () => sb.manager.saveServer({ name: "new-srv", scope: "global", transport: "stdio", command: "echo" }),
+      (err) => err.code === "CONFIG_CORRUPTED" && Boolean(err.backupPath) && fs.existsSync(err.backupPath)
+    );
+    assert.equal(fs.readFileSync(gPath, "utf8"), truncated, "Original truncated file must stay untouched");
+
+    assert.throws(
+      () => sb.manager.toggleDisabled({ name: "keepme", scope: "global", disabled: true }),
+      (err) => err.code === "CONFIG_CORRUPTED"
+    );
+    assert.throws(
+      () => sb.manager.deleteServer({ name: "keepme", scope: "global" }),
+      (err) => err.code === "CONFIG_CORRUPTED"
+    );
+    assert.throws(
+      () =>
+        sb.manager.importFromJson({
+          rawJson: JSON.stringify({ mcpServers: { imp: { command: "echo" } } }),
+          scope: "global",
+        }),
+      (err) => err.code === "CONFIG_CORRUPTED"
+    );
+
+    const listedBroken = sb.manager.listServers(sb.workspace);
+    assert.equal(listedBroken.configIssues.length, 1);
+    assert.equal(listedBroken.configIssues[0].code, "CONFIG_CORRUPTED");
+    assert.equal(listedBroken.configIssues[0].configPath, gPath);
+
+    // 2. Non-object JSON root or invalid mcpServers shape must also refuse overwrite
+    fs.writeFileSync(gPath, "[]\n", "utf8");
+    assert.throws(
+      () => sb.manager.saveServer({ name: "s1", scope: "global", transport: "stdio", command: "echo" }),
+      (err) => err.code === "CONFIG_CORRUPTED"
+    );
+    assert.equal(fs.readFileSync(gPath, "utf8"), "[]\n");
+
+    fs.writeFileSync(gPath, JSON.stringify({ mcpServers: "invalid-shape" }), "utf8");
+    assert.throws(
+      () => sb.manager.saveServer({ name: "s1", scope: "global", transport: "stdio", command: "echo" }),
+      (err) => err.code === "CONFIG_CORRUPTED"
+    );
+
+    // 3. Unreadable file (chmod 000 on POSIX) must refuse overwrite instead of POSIX rename bypass
+    const pPath = sb.manager.getProjectConfigPath(sb.workspace);
+    fs.mkdirSync(path.dirname(pPath), { recursive: true });
+    const protectedContent = JSON.stringify({ mcpServers: { keeper: { command: "python3" } } }, null, 2) + "\n";
+    fs.writeFileSync(pPath, protectedContent, "utf8");
+    if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+      fs.chmodSync(pPath, 0o000);
+      try {
+        assert.equal(readJsonStrict(pPath).status, "unreadable");
+        assert.throws(
+          () =>
+            sb.manager.saveServer({
+              name: "overwrite-attempt",
+              scope: "project-config",
+              workspace: sb.workspace,
+              transport: "stdio",
+              command: "echo",
+            }),
+          (err) => err.code === "CONFIG_UNREADABLE"
+        );
+      } finally {
+        fs.chmodSync(pPath, 0o644);
+      }
+      assert.equal(fs.readFileSync(pPath, "utf8"), protectedContent, "Unreadable file must remain intact");
+    }
+
+    // 4. External concurrent write conflict detection (stale expectedHash + mid-write external edit)
+    const validInit = JSON.stringify({ mcpServers: { base: { command: "echo" } } }, null, 2) + "\n";
+    fs.writeFileSync(gPath, validInit, "utf8");
+    const firstHash = readJsonStrict(gPath).hash;
+
+    assert.throws(
+      () =>
+        sb.manager.saveServer({
+          name: "conflict-1",
+          scope: "global",
+          transport: "stdio",
+          command: "echo",
+          expectedHash: "deadbeef",
+        }),
+      (err) => err.code === "CONFIG_CONFLICT"
+    );
+
+    const externalWrite = JSON.stringify(
+      { mcpServers: { base: { command: "echo" }, externalSrv: { command: "node" } } },
+      null,
+      2
+    );
+    assert.throws(
+      () =>
+        sb.manager.saveServer({
+          name: "race-srv",
+          scope: "global",
+          transport: "stdio",
+          command: "echo",
+          expectedHash: firstHash,
+          _onBeforeWrite: ({ filePath }) => {
+            // Simulate an external editor writing concurrently before commit
+            fs.writeFileSync(filePath, externalWrite, "utf8");
+          },
+        }),
+      (err) => err.code === "CONFIG_CONFLICT"
+    );
+    const afterRace = JSON.parse(fs.readFileSync(gPath, "utf8"));
+    assert.ok(afterRace.mcpServers.externalSrv, "External concurrent write must be preserved");
+    assert.equal(afterRace.mcpServers["race-srv"], undefined);
+  } finally {
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
+test("F06: Distinct valid MCP names never collide in project-plugin scope, legacy dirs remain compatible, and traversal is blocked", () => {
+  const sb = makeSandbox();
+  try {
+    // 1. Punctuation variants: a.b, a_b, a-b must coexist in separate directories
+    const rDot = sb.manager.saveServer({
+      name: "a.b",
+      scope: "project-plugin",
+      workspace: sb.workspace,
+      transport: "stdio",
+      command: "cmd-dot",
+    });
+    const rUnder = sb.manager.saveServer({
+      name: "a_b",
+      scope: "project-plugin",
+      workspace: sb.workspace,
+      transport: "stdio",
+      command: "cmd-under",
+    });
+    const rDash = sb.manager.saveServer({
+      name: "a-b",
+      scope: "project-plugin",
+      workspace: sb.workspace,
+      transport: "stdio",
+      command: "cmd-dash",
+    });
+    assert.notEqual(rDot.pluginName, rUnder.pluginName);
+    assert.notEqual(rDot.pluginName, rDash.pluginName);
+    assert.notEqual(rUnder.pluginName, rDash.pluginName);
+    for (const r of [rDot, rUnder, rDash]) {
+      assert.ok(SLUG_NAME_RE.test(r.pluginName), `Plugin ID ${r.pluginName} must be kebab-case`);
+      assert.ok(r.pluginName.length <= 64);
+    }
+
+    // 2. Case variants (MySrv vs mysrv) and long shared-prefix names (>48 chars)
+    const rUpper = sb.manager.saveServer({
+      name: "MySrv",
+      scope: "project-plugin",
+      workspace: sb.workspace,
+      transport: "stdio",
+      command: "cmd-upper",
+    });
+    const rLower = sb.manager.saveServer({
+      name: "mysrv",
+      scope: "project-plugin",
+      workspace: sb.workspace,
+      transport: "stdio",
+      command: "cmd-lower",
+    });
+    assert.notEqual(rUpper.pluginName, rLower.pluginName);
+
+    const longPrefix = "x".repeat(48);
+    const l1 = sb.manager.saveServer({
+      name: `${longPrefix}111`,
+      scope: "project-plugin",
+      workspace: sb.workspace,
+      transport: "stdio",
+      command: "cmd-l1",
+    });
+    const l2 = sb.manager.saveServer({
+      name: `${longPrefix}222`,
+      scope: "project-plugin",
+      workspace: sb.workspace,
+      transport: "stdio",
+      command: "cmd-l2",
+    });
+    assert.notEqual(l1.pluginName, l2.pluginName);
+
+    const names = sb.manager.listServers(sb.workspace).servers.map((s) => s.name);
+    for (const expected of ["a.b", "a_b", "a-b", "MySrv", "mysrv", `${longPrefix}111`, `${longPrefix}222`]) {
+      assert.ok(names.includes(expected), `Expected ${expected} to survive without overwrite`);
+    }
+
+    // 3. Duplicate creation of exact same name without previousName/overwrite must fail
+    assert.throws(
+      () =>
+        sb.manager.saveServer({
+          name: "a.b",
+          scope: "project-plugin",
+          workspace: sb.workspace,
+          transport: "stdio",
+          command: "hijack",
+        }),
+      (err) => err.code === "SERVER_ALREADY_EXISTS"
+    );
+
+    // 4. Direct directory collision guard: pre-seed target canonical dir with a different server key
+    const victimId = buildProjectPluginId("clash-new");
+    const victimDir = path.join(sb.workspace, ".agents", "plugins", victimId);
+    fs.mkdirSync(victimDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(victimDir, "mcp_config.json"),
+      JSON.stringify({ mcpServers: { "other-owner": { command: "keep" } } }, null, 2),
+      "utf8"
+    );
+    assert.throws(
+      () =>
+        sb.manager.saveServer({
+          name: "clash-new",
+          scope: "project-plugin",
+          workspace: sb.workspace,
+          transport: "stdio",
+          command: "overwrite",
+        }),
+      (err) => err.code === "PLUGIN_DIR_COLLISION"
+    );
+
+    // 5. Legacy v1.0.1 directory compatibility (`md-mcp-legacy-srv` without hash suffix)
+    const legacyDir = path.join(sb.workspace, ".agents", "plugins", "md-mcp-legacy-srv");
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(legacyDir, "plugin.json"),
+      JSON.stringify({ name: "md-mcp-legacy-srv", version: "1.0.0" }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(legacyDir, "mcp_config.json"),
+      JSON.stringify({ mcpServers: { "legacy.srv": { command: "old-cmd" } } }),
+      "utf8"
+    );
+    sb.manager.toggleDisabled({ name: "legacy.srv", scope: "project-plugin", workspace: sb.workspace, disabled: true });
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(legacyDir, "mcp_config.json"), "utf8")).mcpServers["legacy.srv"].disabled,
+      true
+    );
+    // Delete without pluginName must delete only legacy.srv, leaving a.b untouched
+    sb.manager.deleteServer({ name: "legacy.srv", scope: "project-plugin", workspace: sb.workspace });
+    assert.equal(fs.existsSync(legacyDir), false);
+    assert.ok(sb.manager.listServers(sb.workspace).servers.some((s) => s.name === "a.b"));
+
+    // 6. Path traversal in pluginName must be rejected
+    assert.throws(
+      () =>
+        sb.manager.deleteServer({
+          name: "a.b",
+          scope: "project-plugin",
+          workspace: sb.workspace,
+          pluginName: "../escape",
+        }),
+      (err) => err.code === "INVALID_PLUGIN_NAME"
+    );
+
+    // 7. Batch JSON import deduplicates colliding normalized names
+    const parsedBatch = parseMcpJsonInput(
+      JSON.stringify({
+        mcpServers: {
+          "foo bar": { command: "node", args: ["1.js"] },
+          "foo/bar": { command: "node", args: ["2.js"] },
+        },
+      })
+    );
+    assert.equal(parsedBatch.count, 2);
+    assert.notEqual(parsedBatch.servers[0].name, parsedBatch.servers[1].name);
+  } finally {
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
+test("F07: HTTP/SSE & Stdio probes distinguish connected, auth_required, reachable_error, and never hang on persistent SSE", async () => {
+  const sb = makeSandbox();
+  const openSockets = new Set();
+
+  const srv = http.createServer((req, res) => {
+    if (req.url === "/html-200") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end("<!doctype html><html><body>Not MCP</body></html>");
+      return;
+    }
+    if (req.url === "/empty-200") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end("");
+      return;
+    }
+    if (req.url === "/rpc-error") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32601, message: "Method not found" } }));
+      return;
+    }
+    if (req.url === "/auth-403") {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "forbidden" }));
+      return;
+    }
+    if (req.url === "/no-tools-mcp") {
+      let body = "";
+      req.on("data", (c) => (body += c.toString("utf8")));
+      req.on("end", () => {
+        const rpc = JSON.parse(body || "{}");
+        if (rpc.method === "initialize") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              result: { protocolVersion: "2025-03-26", capabilities: { resources: {} }, serverInfo: { name: "res-only" } },
+            })
+          );
+        } else if (rpc.method === "notifications/initialized") {
+          res.writeHead(202);
+          res.end();
+        } else if (rpc.method === "tools/list") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: 2, error: { code: -32601, message: "No tools" } }));
+        }
+      });
+      return;
+    }
+    if (req.url === "/persistent-sse") {
+      let body = "";
+      req.on("data", (c) => (body += c.toString("utf8")));
+      req.on("end", () => {
+        const rpc = JSON.parse(body || "{}");
+        if (rpc.method === "notifications/initialized") {
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+        });
+        // Send valid JSON-RPC reply over SSE and intentionally KEEP STREAM OPEN indefinitely
+        if (rpc.method === "initialize") {
+          res.write(
+            'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"sse-live","version":"1.2.3"}}}\n\n'
+          );
+        } else if (rpc.method === "tools/list") {
+          res.write(
+            'event: message\ndata: {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"sse_alpha"},{"name":"sse_beta"}]}}\n\n'
+          );
+        }
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  srv.on("connection", (sock) => {
+    openSockets.add(sock);
+    sock.on("close", () => openSockets.delete(sock));
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const { port } = srv.address();
+
+  try {
+    // 1. HTML 200 -> reachable_error, ok=false
+    const pHtml = await sb.manager.testConnection({ transport: "http", serverUrl: `http://127.0.0.1:${port}/html-200` });
+    assert.equal(pHtml.ok, false);
+    assert.equal(pHtml.status, "reachable_error");
+    assert.equal(pHtml.reachable, true);
+    assert.equal(pHtml.handshakeOk, false);
+    assert.equal(pHtml.serverInfo, null);
+
+    // 2. Empty JSON 200 -> reachable_error, ok=false
+    const pEmpty = await sb.manager.testConnection({ transport: "http", serverUrl: `http://127.0.0.1:${port}/empty-200` });
+    assert.equal(pEmpty.ok, false);
+    assert.equal(pEmpty.status, "reachable_error");
+    assert.equal(pEmpty.reachable, true);
+
+    // 3. JSON-RPC error 200 -> reachable_error, preserves rpcError
+    const pRpcErr = await sb.manager.testConnection({ transport: "http", serverUrl: `http://127.0.0.1:${port}/rpc-error` });
+    assert.equal(pRpcErr.ok, false);
+    assert.equal(pRpcErr.status, "reachable_error");
+    assert.equal(pRpcErr.rpcError?.code, -32601);
+
+    // 4. HTTP 403 -> auth_required, ok=false, reachable=true
+    const p403 = await sb.manager.testConnection({ transport: "http", serverUrl: `http://127.0.0.1:${port}/auth-403` });
+    assert.equal(p403.ok, false);
+    assert.equal(p403.status, "auth_required");
+    assert.equal(p403.reachable, true);
+    assert.equal(p403.authRequired, true);
+
+    // 5. Persistent SSE stream -> completes fast (< 2s) without hanging, discovers tools
+    const t0 = Date.now();
+    const pSse = await sb.manager.testConnection({ transport: "http", serverUrl: `http://127.0.0.1:${port}/persistent-sse` });
+    const dt = Date.now() - t0;
+    assert.equal(pSse.ok, true);
+    assert.equal(pSse.status, "connected");
+    assert.equal(pSse.handshakeOk, true);
+    assert.equal(pSse.toolsVerified, true);
+    assert.equal(pSse.serverInfo?.name, "sse-live");
+    assert.deepEqual(pSse.tools, ["sse_alpha", "sse_beta"]);
+    assert.ok(dt < 2000, `SSE probe should return immediately after matching frame, took ${dt}ms`);
+
+    // 6. Resource-only MCP server without tools capability (-32601 on tools/list) -> connected with warning
+    const pNoTools = await sb.manager.testConnection({ transport: "http", serverUrl: `http://127.0.0.1:${port}/no-tools-mcp` });
+    assert.equal(pNoTools.ok, true);
+    assert.equal(pNoTools.status, "connected");
+    assert.equal(pNoTools.toolsVerified, false);
+    assert.equal(pNoTools.toolCount, 0);
+
+    // 7. Stdio server returning JSON-RPC error on tools/list despite declaring tools capability -> reachable_error
+    const fakeStdioScript = path.join(sb.root, "broken-tools-stdio.mjs");
+    fs.writeFileSync(
+      fakeStdioScript,
+      `
+      let buf = "";
+      process.stdin.on("data", (c) => {
+        buf += c.toString("utf8");
+        const lines = buf.split("\\n");
+        buf = lines.pop() || "";
+        for (const l of lines) {
+          if (!l.trim()) continue;
+          const m = JSON.parse(l);
+          if (m.method === "initialize") {
+            process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "bad-tools" } } }) + "\\n");
+          } else if (m.method === "tools/list") {
+            process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, error: { code: -32000, message: "DB failed" } }) + "\\n");
+          }
+        }
+      });
+      `,
+      "utf8"
+    );
+    const pStdioErr = await sb.manager.testConnection({
+      transport: "stdio",
+      command: process.execPath,
+      args: [fakeStdioScript],
+    });
+    assert.equal(pStdioErr.ok, false);
+    assert.equal(pStdioErr.status, "reachable_error");
+    assert.equal(pStdioErr.handshakeOk, true);
+    assert.equal(pStdioErr.toolsVerified, false);
+    assert.equal(pStdioErr.rpcError?.code, -32000);
+  } finally {
+    for (const sock of openSockets) sock.destroy();
+    srv.close();
+    fs.rmSync(sb.root, { recursive: true, force: true });
   }
 });

@@ -67,10 +67,11 @@ function okResult(text, structuredContent) {
 
 function errResult(err) {
   const msg = err instanceof Error ? err.message : String(err);
+  const code = err && typeof err === "object" && err.code ? String(err.code) : undefined;
   return {
     isError: true,
     content: [{ type: "text", text: `Error: ${msg}` }],
-    structuredContent: { ok: false, error: msg },
+    structuredContent: { ok: false, error: msg, ...(code ? { code } : {}) },
   };
 }
 
@@ -79,7 +80,7 @@ async function main() {
   const manager = new McpDockManager({ dataDir });
 
   const server = new McpServer(
-    { name: "mcp-dock", version: "1.0.1" },
+    { name: "mcp-dock", version: "1.0.2" },
     { capabilities: { resources: {}, tools: {} } }
   );
 
@@ -312,6 +313,8 @@ async function main() {
         enabledTools: z.array(z.string()).optional(),
         disabledTools: z.array(z.string()).optional(),
         eagerTools: z.array(z.string()).optional(),
+        overwrite: z.boolean().optional(),
+        expectedHash: z.string().optional(),
       },
       annotations: {
         readOnlyHint: false,
@@ -389,6 +392,7 @@ async function main() {
         scope: z.enum(["project-plugin", "project-config", "global"]),
         workspace: z.string().optional(),
         fallbackName: z.string().optional(),
+        overwrite: z.boolean().optional(),
       },
       annotations: {
         readOnlyHint: false,
@@ -488,6 +492,7 @@ async function main() {
         workspace: z.string().optional(),
         pluginName: z.string().optional(),
         removeSource: z.boolean().optional(),
+        overwrite: z.boolean().optional(),
       },
       annotations: {
         readOnlyHint: false,
@@ -543,10 +548,13 @@ async function main() {
       try {
         const ws = await detectWorkspace(args.workspace || "");
         const result = await manager.testConnection({ ...args, workspace: ws });
-        return okResult(
-          result.ok ? "Connection probe succeeded." : `Probe failed: ${result.error}`,
-          result
-        );
+        const summary =
+          result.status === "connected"
+            ? `MCP handshake succeeded (${result.transport}, ${result.toolCount ?? 0} tool(s)).`
+            : result.status === "auth_required"
+              ? `Endpoint reachable (HTTP ${result.httpStatus}), authentication required.`
+              : `Probe ${result.status || "failed"}: ${result.error || "Unknown error"}`;
+        return okResult(summary, result);
       } catch (err) {
         return errResult(err);
       }

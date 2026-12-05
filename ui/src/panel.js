@@ -17,6 +17,7 @@ import {
   createTranslator,
   escapeHtml,
   formFromExistingServer,
+  renderConfigIssuesHtml,
   renderMcpFormHtml,
   renderProbeResultHtml,
   syncFormDom,
@@ -33,6 +34,7 @@ const state = {
   workspace: "",
   recentWorkspaces: [],
   servers: [],
+  configIssues: [],
   counts: { total: 0, project: 0, global: 0, plugin: 0, disabled: 0 },
   templates: [],
   scopeFilter: "all",
@@ -61,14 +63,15 @@ function applyBootstrap(sc) {
   state.workspace = sc.workspace || "";
   state.recentWorkspaces = sc.recentWorkspaces || [];
   state.servers = sc.serversData?.servers || [];
+  state.configIssues = sc.serversData?.configIssues || [];
   state.counts = sc.serversData?.counts || { total: 0, project: 0, global: 0, plugin: 0, disabled: 0 };
   if (sc.meta?.templates) state.templates = sc.meta.templates;
 }
 
-async function callServer(name, args = {}) {
+async function callServer(name, args = {}, { allowLogicalFail = false } = {}) {
   const res = await app.callServerTool({ name, arguments: args });
   const sc = res?.structuredContent;
-  if (res?.isError || sc?.ok === false) {
+  if (res?.isError || (!allowLogicalFail && sc?.ok === false)) {
     throw new Error(sc?.error || res?.content?.[0]?.text || `Tool ${name} failed`);
   }
   return sc;
@@ -128,13 +131,17 @@ async function probeCard(server) {
   state.probesById[server.id] = { loading: true, result: null };
   render();
   try {
-    const res = await callServer("md_test_connection", {
-      existing: true,
-      name: server.name,
-      scope: server.scope,
-      workspace: state.workspace,
-      pluginName: server.pluginName,
-    });
+    const res = await callServer(
+      "md_test_connection",
+      {
+        existing: true,
+        name: server.name,
+        scope: server.scope,
+        workspace: state.workspace,
+        pluginName: server.pluginName,
+      },
+      { allowLogicalFail: true }
+    );
     state.probesById[server.id] = { loading: false, result: res };
   } catch (e) {
     state.probesById[server.id] = {
@@ -160,7 +167,7 @@ async function probeModal() {
   render();
   try {
     const payload = buildSavePayloadFromForm(state.modal.form, state.workspace);
-    const res = await callServer("md_test_connection", payload);
+    const res = await callServer("md_test_connection", payload, { allowLogicalFail: true });
     state.modal.probeResult = res;
   } catch (e) {
     state.modal.probeResult = { ok: false, error: e.message, elapsedMs: 0 };
@@ -427,6 +434,7 @@ function render() {
     </div>
 
     <main class="content">
+      ${renderConfigIssuesHtml(state.configIssues, t)}
       ${renderServersList(t)}
     </main>
 

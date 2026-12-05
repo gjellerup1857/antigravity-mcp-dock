@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "mcp-dock",
   "displayName": "MCP Dock",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Create, import JSON, live-test, and manage custom Stdio or Streamable HTTP MCP servers inline in chat or side panel with strict secret masking.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

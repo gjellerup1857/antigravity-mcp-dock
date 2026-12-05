@@ -86,8 +86,29 @@ export const MCP_TEMPLATES = [
 ];
 
 // ──────────────────────────────────────────────────────────────
-// Safe IO & Validation Helpers
+// Safe IO, Locking & Validation Helpers
 // ──────────────────────────────────────────────────────────────
+
+const SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms) {
+  if (ms > 0) Atomics.wait(SLEEP_ARRAY, 0, 0, ms);
+}
+
+export function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+export function createCodedError(code, message, extra = {}) {
+  const err = new Error(message);
+  err.code = code;
+  Object.assign(err, extra);
+  return err;
+}
+
+export function sha256Hex(text) {
+  return crypto.createHash("sha256").update(String(text ?? ""), "utf8").digest("hex");
+}
 
 export function safeReadText(filePath) {
   try {
@@ -107,6 +128,82 @@ export function safeReadJson(filePath, fallback = null) {
   }
 }
 
+/**
+ * Strictly distinguish not_found, unreadable, invalid_json, and valid JSON object.
+ * Never conflates missing files with permission errors or corrupted JSON.
+ */
+export function readJsonStrict(filePath, { requireMcpConfigShape = false } = {}) {
+  let rawText;
+  try {
+    rawText = fs.readFileSync(filePath, "utf8");
+  } catch (err) {
+    if (err && err.code === "ENOENT") {
+      return {
+        status: "not_found",
+        data: null,
+        rawText: null,
+        hash: null,
+        error: null,
+        errorCode: "ENOENT",
+      };
+    }
+    return {
+      status: "unreadable",
+      data: null,
+      rawText: null,
+      hash: null,
+      error: err instanceof Error ? err.message : String(err),
+      errorCode: err?.code || "READ_ERROR",
+    };
+  }
+
+  const hash = sha256Hex(rawText);
+  let data;
+  try {
+    data = JSON.parse(rawText);
+  } catch (err) {
+    return {
+      status: "invalid_json",
+      data: null,
+      rawText,
+      hash,
+      error: `Invalid JSON syntax: ${err instanceof Error ? err.message : String(err)}`,
+      errorCode: "INVALID_JSON",
+    };
+  }
+
+  if (!isPlainObject(data)) {
+    return {
+      status: "invalid_json",
+      data: null,
+      rawText,
+      hash,
+      error: "JSON root must be an object.",
+      errorCode: "INVALID_JSON_ROOT",
+    };
+  }
+
+  if (requireMcpConfigShape && data.mcpServers !== undefined && !isPlainObject(data.mcpServers)) {
+    return {
+      status: "invalid_json",
+      data: null,
+      rawText,
+      hash,
+      error: "'mcpServers' field must be a JSON object.",
+      errorCode: "INVALID_MCP_SERVERS_SHAPE",
+    };
+  }
+
+  return {
+    status: "ok",
+    data,
+    rawText,
+    hash,
+    error: null,
+    errorCode: null,
+  };
+}
+
 export function atomicWriteText(filePath, content) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
@@ -114,8 +211,15 @@ export function atomicWriteText(filePath, content) {
     dir,
     `.${path.basename(filePath)}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`
   );
-  fs.writeFileSync(tmpPath, content, "utf8");
-  fs.renameSync(tmpPath, filePath);
+  try {
+    fs.writeFileSync(tmpPath, content, "utf8");
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {}
+    throw err;
+  }
 }
 
 export function atomicWriteJson(filePath, data) {
@@ -146,6 +250,45 @@ export function toPluginSlug(raw) {
     .replace(/-{2,}/g, "-")
     .slice(0, 48);
   return slug && SLUG_NAME_RE.test(slug) ? slug : "custom-server";
+}
+
+/**
+ * Collision-resistant Antigravity-compliant lowercase kebab-case plugin ID:
+ * `md-mcp-<slug<=36>-<sha256(exactName)[0..9]>` (max 54 chars).
+ * Distinguishes case (`MySrv` vs `mysrv`), punctuation (`a.b` vs `a_b` vs `a-b`),
+ * and long shared-prefix names (>48 chars) even on case-insensitive filesystems.
+ */
+export function buildProjectPluginId(serverName) {
+  const exact = String(serverName || "");
+  const slug36 = toPluginSlug(exact).slice(0, 36).replace(/-+$/g, "") || "srv";
+  const hash10 = sha256Hex(exact).slice(0, 10);
+  return `${PROJECT_PLUGIN_PREFIX}${slug36}-${hash10}`;
+}
+
+export function assertSafePluginName(pluginName, { requireManagedPrefix = false } = {}) {
+  const p = String(pluginName || "").trim();
+  if (!p) {
+    throw createCodedError("INVALID_PLUGIN_NAME", "Plugin directory name cannot be empty.");
+  }
+  if (
+    p !== path.basename(p) ||
+    p.includes("..") ||
+    p.includes("/") ||
+    p.includes("\\") ||
+    p.startsWith(".")
+  ) {
+    throw createCodedError(
+      "INVALID_PLUGIN_NAME",
+      `Unsafe plugin directory name "${p}".`
+    );
+  }
+  if (requireManagedPrefix && !p.startsWith(PROJECT_PLUGIN_PREFIX)) {
+    throw createCodedError(
+      "UNMANAGED_PLUGIN",
+      `Refusing to modify non-MCP-Dock plugin "${p}".`
+    );
+  }
+  return p;
 }
 
 export function maskSecretUrl(rawUrl) {
@@ -352,11 +495,20 @@ export function parseMcpJsonInput(rawText, fallbackName = "") {
     throw new Error("No MCP server definitions found inside the pasted JSON.");
   }
 
+  const seenNames = new Set();
   const servers = entries.map(([rawName, rawCfg]) => {
     const check = validateServerName(rawName);
-    const name = check.ok ? check.name : toPluginSlug(rawName);
+    let name = check.ok ? check.name : toPluginSlug(rawName);
     const normalized = { ...rawCfg };
     const { transport, warnings } = detectTransportAndWarnings(normalized);
+    if (seenNames.has(name)) {
+      const deduped = `${name.slice(0, 56).replace(/-+$/g, "") || "srv"}-${sha256Hex(rawName).slice(0, 6)}`;
+      warnings.push(
+        `Normalized name "${name}" collided with another entry in the same import; renamed to "${deduped}".`
+      );
+      name = deduped;
+    }
+    seenNames.add(name);
     // Auto-normalize legacy `httpUrl` to `serverUrl` during import while preserving warning
     if (normalized.httpUrl && !normalized.serverUrl && !normalized.url) {
       normalized.serverUrl = normalized.httpUrl;
@@ -416,8 +568,264 @@ export class McpDockManager {
   }
 
   getProjectPluginDir(workspace, serverName) {
-    const slug = toPluginSlug(serverName);
-    return path.join(workspace, ".agents", "plugins", `${PROJECT_PLUGIN_PREFIX}${slug}`);
+    return path.join(workspace, ".agents", "plugins", buildProjectPluginId(serverName));
+  }
+
+  getBackupsDir() {
+    return path.join(this.dataDir, "backups");
+  }
+
+  getLocksDir() {
+    return path.join(this.dataDir, "locks");
+  }
+
+  backupCorruptedFile(filePath, rawText, reason = "corrupted") {
+    if (typeof rawText !== "string") return "";
+    try {
+      const backupsDir = this.getBackupsDir();
+      fs.mkdirSync(backupsDir, { recursive: true });
+      const base = path.basename(filePath).replace(/[^a-z0-9._-]/gi, "_");
+      const hash8 = sha256Hex(rawText).slice(0, 8);
+      const backupPath = path.join(backupsDir, `${base}.${reason}.${hash8}.bak`);
+      if (!fs.existsSync(backupPath)) {
+        atomicWriteText(backupPath, rawText);
+      }
+      // Keep the most recent 20 backup files to prevent unbounded growth
+      try {
+        const files = fs
+          .readdirSync(backupsDir)
+          .filter((f) => f.endsWith(".bak"))
+          .map((f) => {
+            const p = path.join(backupsDir, f);
+            return { p, mtime: fs.statSync(p).mtimeMs };
+          })
+          .sort((a, b) => b.mtime - a.mtime);
+        for (const old of files.slice(20)) {
+          try {
+            fs.unlinkSync(old.p);
+          } catch {}
+        }
+      } catch {}
+      return backupPath;
+    } catch {
+      return "";
+    }
+  }
+
+  withFileLock(filePath, fn, { timeoutMs = 500, staleMs = 10000 } = {}) {
+    const locksDir = this.getLocksDir();
+    fs.mkdirSync(locksDir, { recursive: true });
+    const lockPath = path.join(locksDir, `${sha256Hex(path.resolve(filePath)).slice(0, 16)}.lock`);
+    const deadline = Date.now() + timeoutMs;
+    let acquired = false;
+
+    while (!acquired) {
+      try {
+        const fd = fs.openSync(lockPath, "wx");
+        try {
+          fs.writeFileSync(
+            fd,
+            JSON.stringify({ pid: process.pid, createdAt: Date.now(), target: path.resolve(filePath) }),
+            "utf8"
+          );
+        } finally {
+          fs.closeSync(fd);
+        }
+        acquired = true;
+      } catch (err) {
+        if (!err || err.code !== "EEXIST") throw err;
+        // Reclaim stale lock if owner PID is gone or lock exceeded stale window
+        let stale = false;
+        try {
+          const stat = fs.statSync(lockPath);
+          const age = Date.now() - stat.mtimeMs;
+          const info = safeReadJson(lockPath, null);
+          if (age > staleMs) {
+            if (info?.pid && info.pid !== process.pid) {
+              try {
+                process.kill(info.pid, 0);
+                stale = age > staleMs * 2;
+              } catch (killErr) {
+                stale = killErr?.code === "ESRCH";
+              }
+            } else {
+              stale = true;
+            }
+          }
+        } catch {
+          stale = true;
+        }
+        if (stale) {
+          try {
+            fs.unlinkSync(lockPath);
+            continue;
+          } catch {}
+        }
+        if (Date.now() >= deadline) {
+          throw createCodedError(
+            "CONFIG_LOCKED",
+            `Configuration file "${filePath}" is busy (locked by another write). Retry shortly.`,
+            { configPath: filePath }
+          );
+        }
+        sleepSync(15);
+      }
+    }
+
+    try {
+      return fn();
+    } finally {
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {}
+    }
+  }
+
+  /**
+   * Safe transactional JSON config mutation:
+   *  - Refuses to overwrite unreadable or corrupted JSON (preserving the original file untouched
+   *    and writing a non-destructive backup copy under dataDir/backups/).
+   *  - Guards against concurrent external writes via file locking + pre-write hash re-verification.
+   */
+  mutateJsonConfig(
+    filePath,
+    mutator,
+    { expectedHash = "", requireMcpConfigShape = true, allowCreate = true, onBeforeWrite = null } = {}
+  ) {
+    return this.withFileLock(filePath, () => {
+      const before = readJsonStrict(filePath, { requireMcpConfigShape });
+      if (before.status === "unreadable") {
+        throw createCodedError(
+          "CONFIG_UNREADABLE",
+          `Cannot read "${filePath}" (${before.errorCode}: ${before.error}). Refusing to overwrite original file.`,
+          { configPath: filePath, causeCode: before.errorCode }
+        );
+      }
+      if (before.status === "invalid_json") {
+        const backupPath = this.backupCorruptedFile(filePath, before.rawText, "corrupted");
+        throw createCodedError(
+          "CONFIG_CORRUPTED",
+          `Configuration file "${filePath}" contains invalid JSON (${before.error}). Original file was preserved untouched${backupPath ? ` (backup saved at ${backupPath})` : ""}. Fix the JSON syntax before saving.`,
+          { configPath: filePath, backupPath }
+        );
+      }
+      if (before.status === "not_found" && !allowCreate) {
+        throw createCodedError(
+          "CONFIG_NOT_FOUND",
+          `Configuration file "${filePath}" does not exist.`,
+          { configPath: filePath }
+        );
+      }
+      if (expectedHash && before.hash !== expectedHash) {
+        throw createCodedError(
+          "CONFIG_CONFLICT",
+          `Configuration file "${filePath}" was modified externally since it was loaded. Refresh and retry.`,
+          { configPath: filePath, expectedHash, actualHash: before.hash }
+        );
+      }
+
+      const working = before.status === "ok" ? structuredClone(before.data) : {};
+      const mutated = mutator(working, before);
+      const skipWrite = Boolean(mutated && mutated.skipWrite);
+      const nextDoc = mutated && Object.prototype.hasOwnProperty.call(mutated, "doc") ? mutated.doc : working;
+      const value = mutated && Object.prototype.hasOwnProperty.call(mutated, "value") ? mutated.value : undefined;
+
+      if (skipWrite) {
+        return { value, configHash: before.hash };
+      }
+
+      if (typeof onBeforeWrite === "function") {
+        onBeforeWrite({ filePath, before });
+      }
+
+      // Re-verify on-disk fingerprint right before committing to detect external concurrent edits
+      const recheck = readJsonStrict(filePath, { requireMcpConfigShape: false });
+      const changedExternally =
+        (before.status === "not_found" && recheck.status !== "not_found") ||
+        (before.status === "ok" && (recheck.status !== "ok" || recheck.hash !== before.hash));
+      if (changedExternally) {
+        let backupPath = "";
+        if (recheck.status === "invalid_json" && typeof recheck.rawText === "string") {
+          backupPath = this.backupCorruptedFile(filePath, recheck.rawText, "conflict");
+        }
+        throw createCodedError(
+          "CONFIG_CONFLICT",
+          `External modification detected on "${filePath}" during write. Aborted to prevent data loss; refresh and retry.`,
+          { configPath: filePath, backupPath }
+        );
+      }
+
+      const serialized = JSON.stringify(nextDoc, null, 2) + "\n";
+      atomicWriteText(filePath, serialized);
+      return { value, configHash: sha256Hex(serialized) };
+    });
+  }
+
+  /**
+   * Locate the managed project-plugin directory that owns `serverName` by exact key match.
+   * Transparently supports both new hashed directories (`md-mcp-<slug>-<hash10>`)
+   * and legacy v1.0.0/v1.0.1 directories (`md-mcp-<slug>`).
+   */
+  resolveProjectPluginDir(workspace, serverName, explicitPluginName = "", { strict = true } = {}) {
+    if (!workspace) return null;
+    const pluginsRoot = path.join(workspace, ".agents", "plugins");
+    const inspectDir = (dirName) => {
+      const pluginDir = path.join(pluginsRoot, dirName);
+      const configPath = path.join(pluginDir, "mcp_config.json");
+      const res = readJsonStrict(configPath, { requireMcpConfigShape: true });
+      if (res.status === "not_found") return null;
+      if (res.status === "unreadable" || res.status === "invalid_json") {
+        if (strict) {
+          const backupPath =
+            res.status === "invalid_json"
+              ? this.backupCorruptedFile(configPath, res.rawText, "corrupted")
+              : "";
+          throw createCodedError(
+            res.status === "unreadable" ? "CONFIG_UNREADABLE" : "CONFIG_CORRUPTED",
+            `Cannot read project plugin config "${configPath}" (${res.error}).`,
+            { configPath, backupPath }
+          );
+        }
+        return null;
+      }
+      const serversMap = res.data?.mcpServers || {};
+      if (Object.prototype.hasOwnProperty.call(serversMap, serverName)) {
+        return {
+          pluginId: dirName,
+          pluginDir,
+          configPath,
+          entry: serversMap[serverName],
+          allKeys: Object.keys(serversMap),
+          hash: res.hash,
+        };
+      }
+      return null;
+    };
+
+    if (explicitPluginName) {
+      const safeName = assertSafePluginName(explicitPluginName, { requireManagedPrefix: true });
+      const hit = inspectDir(safeName);
+      if (hit) return hit;
+    }
+
+    const canonicalId = buildProjectPluginId(serverName);
+    const canonicalHit = inspectDir(canonicalId);
+    if (canonicalHit) return canonicalHit;
+
+    if (!fs.existsSync(pluginsRoot)) return null;
+    let ents = [];
+    try {
+      ents = fs.readdirSync(pluginsRoot, { withFileTypes: true });
+    } catch {
+      return null;
+    }
+    for (const ent of ents) {
+      if (!ent.isDirectory() || !ent.name.startsWith(PROJECT_PLUGIN_PREFIX)) continue;
+      if (ent.name === canonicalId || ent.name === explicitPluginName) continue;
+      const hit = inspectDir(ent.name);
+      if (hit) return hit;
+    }
+    return null;
   }
 
   getActiveSession() {
@@ -556,6 +964,25 @@ export class McpDockManager {
   listServers(workspace = "") {
     const resolvedWs = workspace ? path.resolve(workspace) : "";
     const servers = [];
+    const configIssues = [];
+    const configHashes = {};
+
+    const readConfigForList = (cfgPath, scope, pluginName = "") => {
+      const res = readJsonStrict(cfgPath, { requireMcpConfigShape: true });
+      if (res.status === "not_found") return null;
+      if (res.status === "unreadable" || res.status === "invalid_json") {
+        configIssues.push({
+          scope,
+          pluginName,
+          configPath: cfgPath,
+          code: res.status === "unreadable" ? "CONFIG_UNREADABLE" : "CONFIG_CORRUPTED",
+          error: res.error,
+        });
+        return null;
+      }
+      configHashes[cfgPath] = res.hash;
+      return res.data;
+    };
 
     // 1. Project plugin MCPs (<workspace>/.agents/plugins/*/mcp_config.json)
     if (resolvedWs) {
@@ -564,7 +991,7 @@ export class McpDockManager {
         for (const ent of fs.readdirSync(pPluginsDir, { withFileTypes: true })) {
           if (!ent.isDirectory() || ent.name.startsWith(".")) continue;
           const cfgPath = path.join(pPluginsDir, ent.name, "mcp_config.json");
-          const cfg = safeReadJson(cfgPath);
+          const cfg = readConfigForList(cfgPath, "project-plugin", ent.name);
           if (!cfg?.mcpServers || typeof cfg.mcpServers !== "object") continue;
           const managedByMcpDock = ent.name.startsWith(PROJECT_PLUGIN_PREFIX);
           for (const [name, entry] of Object.entries(cfg.mcpServers)) {
@@ -584,7 +1011,7 @@ export class McpDockManager {
 
       // 2. Project config MCPs (<workspace>/.agents/mcp_config.json)
       const projCfgPath = this.getProjectConfigPath(resolvedWs);
-      const projCfg = safeReadJson(projCfgPath);
+      const projCfg = readConfigForList(projCfgPath, "project-config");
       if (projCfg?.mcpServers && typeof projCfg.mcpServers === "object") {
         for (const [name, entry] of Object.entries(projCfg.mcpServers)) {
           const cache = this.inspectCachedTools(name);
@@ -602,7 +1029,7 @@ export class McpDockManager {
 
     // 3. Global standalone MCPs (~/.gemini/config/mcp_config.json)
     const globalCfgPath = this.getGlobalConfigPath();
-    const globalCfg = safeReadJson(globalCfgPath);
+    const globalCfg = readConfigForList(globalCfgPath, "global");
     if (globalCfg?.mcpServers && typeof globalCfg.mcpServers === "object") {
       for (const [name, entry] of Object.entries(globalCfg.mcpServers)) {
         const cache = this.inspectCachedTools(name);
@@ -623,7 +1050,7 @@ export class McpDockManager {
       for (const ent of fs.readdirSync(gPluginsDir, { withFileTypes: true })) {
         if (!ent.isDirectory() || ent.name.startsWith(".")) continue;
         const cfgPath = path.join(gPluginsDir, ent.name, "mcp_config.json");
-        const cfg = safeReadJson(cfgPath);
+        const cfg = readConfigForList(cfgPath, "global-plugin", ent.name);
         if (!cfg?.mcpServers || typeof cfg.mcpServers !== "object") continue;
         for (const [name, entry] of Object.entries(cfg.mcpServers)) {
           const cache = this.inspectCachedTools(name, ent.name);
@@ -649,6 +1076,8 @@ export class McpDockManager {
     return {
       workspace: resolvedWs,
       servers,
+      configIssues,
+      configHashes,
       counts: {
         total: servers.length,
         project: servers.filter((s) => s.scope === "project-plugin" || s.scope === "project-config").length,
@@ -663,29 +1092,46 @@ export class McpDockManager {
    * Read the raw (unmasked) on-disk entry for secret preservation during edit or live connection testing.
    * Never expose the return value directly to UI or model!
    */
-  readRawEntryInternal({ name, scope, workspace = "", pluginName = "" }) {
+  readRawEntryInternal({ name, scope, workspace = "", pluginName = "", strict = false }) {
     const resolvedWs = workspace ? path.resolve(workspace) : "";
+    const readFromFile = (cfgPath) => {
+      const res = readJsonStrict(cfgPath, { requireMcpConfigShape: true });
+      if (res.status === "not_found") return null;
+      if (res.status === "unreadable" || res.status === "invalid_json") {
+        if (strict) {
+          const backupPath =
+            res.status === "invalid_json"
+              ? this.backupCorruptedFile(cfgPath, res.rawText, "corrupted")
+              : "";
+          throw createCodedError(
+            res.status === "unreadable" ? "CONFIG_UNREADABLE" : "CONFIG_CORRUPTED",
+            `Cannot read "${cfgPath}" (${res.error}). Refusing to proceed to prevent secret or config loss.`,
+            { configPath: cfgPath, backupPath }
+          );
+        }
+        return null;
+      }
+      const map = res.data?.mcpServers || {};
+      return Object.prototype.hasOwnProperty.call(map, name) ? map[name] : null;
+    };
+
     if (scope === "global") {
-      const cfg = safeReadJson(this.getGlobalConfigPath(), {});
-      return cfg?.mcpServers?.[name] || null;
+      return readFromFile(this.getGlobalConfigPath());
     }
     if (scope === "project-config" && resolvedWs) {
-      const cfg = safeReadJson(this.getProjectConfigPath(resolvedWs), {});
-      return cfg?.mcpServers?.[name] || null;
+      return readFromFile(this.getProjectConfigPath(resolvedWs));
     }
     if (scope === "project-plugin" && resolvedWs) {
-      const dir = pluginName
-        ? path.join(resolvedWs, ".agents", "plugins", pluginName)
-        : this.getProjectPluginDir(resolvedWs, name);
-      const cfg = safeReadJson(path.join(dir, "mcp_config.json"), {});
-      return cfg?.mcpServers?.[name] || null;
+      if (pluginName && !pluginName.startsWith(PROJECT_PLUGIN_PREFIX)) {
+        const safePlug = assertSafePluginName(pluginName, { requireManagedPrefix: false });
+        return readFromFile(path.join(resolvedWs, ".agents", "plugins", safePlug, "mcp_config.json"));
+      }
+      const match = this.resolveProjectPluginDir(resolvedWs, name, pluginName, { strict });
+      return match ? match.entry : null;
     }
     if (scope === "global-plugin" && pluginName) {
-      const cfg = safeReadJson(
-        path.join(this.configDir, "plugins", pluginName, "mcp_config.json"),
-        {}
-      );
-      return cfg?.mcpServers?.[name] || null;
+      const safePlug = assertSafePluginName(pluginName, { requireManagedPrefix: false });
+      return readFromFile(path.join(this.configDir, "plugins", safePlug, "mcp_config.json"));
     }
     return null;
   }
@@ -842,44 +1288,75 @@ export class McpDockManager {
     const name = nameCheck.name;
 
     const prevName = String(payload.previousName || "").trim();
+    const overwrite = Boolean(payload.overwrite);
     const existingRaw = this.readRawEntryInternal({
       name: prevName || name,
       scope,
       workspace,
       pluginName: payload.pluginName || "",
+      strict: true,
     });
 
     const entry = this.buildEntryObject(payload, existingRaw);
     const { warnings } = detectTransportAndWarnings(entry);
     let configPath = "";
+    let savedPluginName = "";
+    let configHash = "";
 
-    if (scope === "global") {
-      configPath = this.getGlobalConfigPath();
-      const doc = safeReadJson(configPath, {});
-      const next = { ...(doc && typeof doc === "object" ? doc : {}) };
-      if (!next.mcpServers || typeof next.mcpServers !== "object") next.mcpServers = {};
-      if (prevName && prevName !== name) delete next.mcpServers[prevName];
-      next.mcpServers[name] = entry;
-      atomicWriteJson(configPath, next);
-    } else if (scope === "project-config") {
-      configPath = this.getProjectConfigPath(workspace);
-      const doc = safeReadJson(configPath, {});
-      const next = { ...(doc && typeof doc === "object" ? doc : {}) };
-      if (!next.mcpServers || typeof next.mcpServers !== "object") next.mcpServers = {};
-      if (prevName && prevName !== name) delete next.mcpServers[prevName];
-      next.mcpServers[name] = entry;
-      atomicWriteJson(configPath, next);
-    } else {
-      // project-plugin: self-contained valid Antigravity plugin under .agents/plugins/md-mcp-<slug>/
-      const slug = toPluginSlug(name);
-      const pluginId = `${PROJECT_PLUGIN_PREFIX}${slug}`;
-      const pluginDir = path.join(workspace, ".agents", "plugins", pluginId);
-      if (prevName && prevName !== name) {
-        const oldDir = this.getProjectPluginDir(workspace, prevName);
-        if (oldDir !== pluginDir && fs.existsSync(oldDir)) {
-          fs.rmSync(oldDir, { recursive: true, force: true });
+    if (scope === "global" || scope === "project-config") {
+      configPath = scope === "global" ? this.getGlobalConfigPath() : this.getProjectConfigPath(workspace);
+      const mutated = this.mutateJsonConfig(
+        configPath,
+        (doc) => {
+          if (!isPlainObject(doc.mcpServers)) doc.mcpServers = {};
+          const alreadyExists = Object.prototype.hasOwnProperty.call(doc.mcpServers, name);
+          const isSameNameEdit = Boolean(prevName && prevName === name);
+          if (alreadyExists && !isSameNameEdit && !overwrite) {
+            throw createCodedError(
+              "SERVER_ALREADY_EXISTS",
+              `MCP server "${name}" already exists in ${scope}. Edit it directly or pass overwrite=true.`,
+              { name, scope, configPath }
+            );
+          }
+          if (prevName && prevName !== name) delete doc.mcpServers[prevName];
+          doc.mcpServers[name] = entry;
+          return { doc };
+        },
+        {
+          expectedHash: payload.expectedHash || "",
+          onBeforeWrite: payload._onBeforeWrite || null,
         }
+      );
+      configHash = mutated.configHash;
+    } else {
+      // project-plugin: self-contained valid Antigravity plugin under .agents/plugins/md-mcp-<slug>-<hash10>/
+      const existingByName = this.resolveProjectPluginDir(workspace, name, "", { strict: true });
+      const prevMatch = prevName
+        ? this.resolveProjectPluginDir(workspace, prevName, payload.pluginName || "", { strict: true })
+        : null;
+      const isSameNameEdit = Boolean(prevName && prevName === name);
+
+      if (existingByName && !isSameNameEdit && !overwrite) {
+        throw createCodedError(
+          "SERVER_ALREADY_EXISTS",
+          `Project plugin MCP server "${name}" already exists in "${existingByName.pluginId}". Edit it directly or pass overwrite=true.`,
+          { name, scope, pluginName: existingByName.pluginId, configPath: existingByName.configPath }
+        );
       }
+
+      // Preserve existing directory only when doing a same-name edit (or explicit overwrite)
+      // on a single-server directory; otherwise allocate a fresh collision-free hashed directory.
+      let pluginId = buildProjectPluginId(name);
+      if (isSameNameEdit && prevMatch && prevMatch.allKeys.length === 1 && prevMatch.allKeys[0] === name) {
+        pluginId = prevMatch.pluginId;
+      } else if (overwrite && existingByName && existingByName.allKeys.length === 1 && existingByName.allKeys[0] === name) {
+        pluginId = existingByName.pluginId;
+      }
+
+      const pluginDir = path.join(workspace, ".agents", "plugins", pluginId);
+      configPath = path.join(pluginDir, "mcp_config.json");
+      savedPluginName = pluginId;
+
       const manifest = {
         $schema: "https://antigravity.google/schemas/v1/plugin.json",
         name: pluginId,
@@ -887,30 +1364,151 @@ export class McpDockManager {
         version: "1.0.0",
         description: `Project-scoped MCP server "${name}" managed by MCP Dock.`,
       };
+
+      // Validate target directory before writing: refuse any directory holding a different server name
+      const mutated = this.mutateJsonConfig(
+        configPath,
+        (doc) => {
+          const existingKeys = isPlainObject(doc.mcpServers) ? Object.keys(doc.mcpServers) : [];
+          const conflictingKeys = existingKeys.filter((k) => k !== name && k !== prevName);
+          if (conflictingKeys.length > 0) {
+            throw createCodedError(
+              "PLUGIN_DIR_COLLISION",
+              `Target plugin directory "${pluginId}" already belongs to another MCP server (${conflictingKeys.join(", ")}). Refusing to overwrite.`,
+              { name, pluginId, conflictingKeys, configPath }
+            );
+          }
+          return { doc: { mcpServers: { [name]: entry } } };
+        },
+        {
+          expectedHash: payload.expectedHash || "",
+          onBeforeWrite: payload._onBeforeWrite || null,
+        }
+      );
+      configHash = mutated.configHash;
       atomicWriteJson(path.join(pluginDir, "plugin.json"), manifest);
-      configPath = path.join(pluginDir, "mcp_config.json");
-      atomicWriteJson(configPath, { mcpServers: { [name]: entry } });
+
+      // Only clean up previous directory AFTER new plugin directory is safely persisted
+      if (prevName && prevName !== name && prevMatch && prevMatch.pluginDir !== pluginDir) {
+        if (prevMatch.allKeys.length === 1 && prevMatch.allKeys[0] === prevName) {
+          fs.rmSync(prevMatch.pluginDir, { recursive: true, force: true });
+        } else {
+          this.mutateJsonConfig(prevMatch.configPath, (oldDoc) => {
+            if (isPlainObject(oldDoc.mcpServers)) delete oldDoc.mcpServers[prevName];
+            return { doc: oldDoc };
+          });
+        }
+      }
     }
 
     return {
       ok: true,
       name,
       scope,
+      pluginName: savedPluginName,
       configPath,
+      configHash,
       warnings,
-      entry: sanitizeServerEntry(name, entry, { scope, configPath }),
+      entry: sanitizeServerEntry(name, entry, {
+        scope,
+        pluginName: savedPluginName,
+        configPath,
+      }),
     };
   }
 
-  importFromJson({ rawJson, scope, workspace = "", fallbackName = "" }) {
+  importFromJson({ rawJson, scope, workspace = "", fallbackName = "", overwrite = false }) {
+    const targetScope = VALID_SCOPES.includes(scope) ? scope : "project-plugin";
+    const resolvedWs = workspace ? path.resolve(workspace) : "";
+    if ((targetScope === "project-plugin" || targetScope === "project-config") && (!resolvedWs || !fs.existsSync(resolvedWs))) {
+      throw new Error("A valid workspace directory is required for project-scoped MCP servers.");
+    }
+
     const parsed = parseMcpJsonInput(rawJson, fallbackName);
+    const prepared = parsed.servers.map((item) => {
+      const cfg = item.config;
+      const entry = this.buildEntryObject(
+        {
+          transport: item.transport === "http" ? "http" : "stdio",
+          command: cfg.command,
+          args: cfg.args,
+          cwd: cfg.cwd,
+          env: cfg.env,
+          serverUrl: cfg.serverUrl || cfg.url,
+          headers: cfg.headers,
+          authProviderType: cfg.authProviderType,
+          oauth: cfg.oauth,
+          disabled: cfg.disabled,
+          timeoutSeconds: cfg.timeoutSeconds,
+          enabledTools: cfg.enabledTools,
+          disabledTools: cfg.disabledTools,
+          eagerTools:
+            cfg.tools && typeof cfg.tools === "object"
+              ? Object.entries(cfg.tools)
+                  .filter(([, v]) => v?.eager === true)
+                  .map(([k]) => k)
+              : [],
+        },
+        null
+      );
+      return { item, entry };
+    });
+
+    if (targetScope === "global" || targetScope === "project-config") {
+      const configPath =
+        targetScope === "global" ? this.getGlobalConfigPath() : this.getProjectConfigPath(resolvedWs);
+      this.mutateJsonConfig(configPath, (doc) => {
+        if (!isPlainObject(doc.mcpServers)) doc.mcpServers = {};
+        if (!overwrite) {
+          const dupes = prepared
+            .map((p) => p.item.name)
+            .filter((n) => Object.prototype.hasOwnProperty.call(doc.mcpServers, n));
+          if (dupes.length > 0) {
+            throw createCodedError(
+              "SERVER_ALREADY_EXISTS",
+              `Cannot import: MCP server(s) already exist in ${targetScope}: ${dupes.join(", ")}.`,
+              { duplicates: dupes, scope: targetScope, configPath }
+            );
+          }
+        }
+        for (const { item, entry } of prepared) {
+          doc.mcpServers[item.name] = entry;
+        }
+        return { doc };
+      });
+      const saved = prepared.map(({ item, entry }) => ({
+        ok: true,
+        name: item.name,
+        scope: targetScope,
+        configPath,
+        warnings: item.warnings,
+        entry: sanitizeServerEntry(item.name, entry, { scope: targetScope, configPath }),
+      }));
+      return { ok: true, importedCount: saved.length, saved };
+    }
+
+    // project-plugin batch: pre-flight all entries for conflicts before writing any directory
+    if (!overwrite) {
+      for (const { item } of prepared) {
+        const hit = this.resolveProjectPluginDir(resolvedWs, item.name, "", { strict: true });
+        if (hit) {
+          throw createCodedError(
+            "SERVER_ALREADY_EXISTS",
+            `Cannot import: project-plugin MCP server "${item.name}" already exists in "${hit.pluginId}".`,
+            { name: item.name, pluginName: hit.pluginId }
+          );
+        }
+      }
+    }
+
     const saved = [];
-    for (const item of parsed.servers) {
+    for (const { item } of prepared) {
       const cfg = item.config;
       const res = this.saveServer({
         name: item.name,
-        scope,
-        workspace,
+        scope: targetScope,
+        workspace: resolvedWs,
+        overwrite,
         transport: item.transport === "http" ? "http" : "stdio",
         command: cfg.command,
         args: cfg.args,
@@ -938,39 +1536,43 @@ export class McpDockManager {
 
   toggleDisabled({ name, scope, workspace = "", pluginName = "", disabled }) {
     const resolvedWs = workspace ? path.resolve(workspace) : "";
-    const raw = this.readRawEntryInternal({ name, scope, workspace: resolvedWs, pluginName });
-    if (!raw) throw new Error(`MCP server "${name}" (${scope}) not found.`);
     if (scope === "global-plugin") {
       throw new Error("Global plugin MCP servers are read-only here; manage them in Customizations.");
     }
-    if (scope === "project-plugin" && pluginName && !pluginName.startsWith(PROJECT_PLUGIN_PREFIX)) {
-      throw new Error(`Project plugin "${pluginName}" is not managed by MCP Dock.`);
+    if (scope === "project-plugin" && pluginName) {
+      assertSafePluginName(pluginName, { requireManagedPrefix: true });
     }
 
-    const updated = { ...raw };
-    if (disabled) updated.disabled = true;
-    else delete updated.disabled;
+    const raw = this.readRawEntryInternal({
+      name,
+      scope,
+      workspace: resolvedWs,
+      pluginName,
+      strict: true,
+    });
+    if (!raw) throw new Error(`MCP server "${name}" (${scope}) not found.`);
+
+    const applyToggle = (doc) => {
+      if (!isPlainObject(doc.mcpServers) || !Object.prototype.hasOwnProperty.call(doc.mcpServers, name)) {
+        throw new Error(`MCP server "${name}" (${scope}) not found.`);
+      }
+      const updated = { ...doc.mcpServers[name] };
+      if (disabled) updated.disabled = true;
+      else delete updated.disabled;
+      doc.mcpServers[name] = updated;
+      return { doc };
+    };
 
     if (scope === "global") {
-      const p = this.getGlobalConfigPath();
-      const doc = safeReadJson(p, {});
-      doc.mcpServers = doc.mcpServers || {};
-      doc.mcpServers[name] = updated;
-      atomicWriteJson(p, doc);
+      this.mutateJsonConfig(this.getGlobalConfigPath(), applyToggle, { allowCreate: false });
     } else if (scope === "project-config") {
-      const p = this.getProjectConfigPath(resolvedWs);
-      const doc = safeReadJson(p, {});
-      doc.mcpServers = doc.mcpServers || {};
-      doc.mcpServers[name] = updated;
-      atomicWriteJson(p, doc);
+      this.mutateJsonConfig(this.getProjectConfigPath(resolvedWs), applyToggle, { allowCreate: false });
     } else if (scope === "project-plugin") {
-      const dir = pluginName
-        ? path.join(resolvedWs, ".agents", "plugins", pluginName)
-        : this.getProjectPluginDir(resolvedWs, name);
-      const p = path.join(dir, "mcp_config.json");
-      const doc = safeReadJson(p, { mcpServers: {} });
-      doc.mcpServers[name] = updated;
-      atomicWriteJson(p, doc);
+      const match = this.resolveProjectPluginDir(resolvedWs, name, pluginName, { strict: true });
+      if (!match) throw new Error(`MCP server "${name}" (${scope}) not found.`);
+      this.mutateJsonConfig(match.configPath, applyToggle, { allowCreate: false });
+    } else {
+      throw new Error(`Unsupported scope: ${scope}`);
     }
 
     return { ok: true, name, scope, disabled: Boolean(disabled) };
@@ -981,42 +1583,59 @@ export class McpDockManager {
     if (scope === "global-plugin") {
       throw new Error("Global plugin MCP servers cannot be deleted from MCP Dock.");
     }
-    if (scope === "global") {
-      const p = this.getGlobalConfigPath();
-      const doc = safeReadJson(p);
-      if (!doc?.mcpServers?.[name]) throw new Error(`Global MCP server "${name}" not found.`);
-      delete doc.mcpServers[name];
-      atomicWriteJson(p, doc);
-      return { ok: true, name, scope };
-    }
-    if (scope === "project-config") {
-      const p = this.getProjectConfigPath(resolvedWs);
-      const doc = safeReadJson(p);
-      if (!doc?.mcpServers?.[name]) throw new Error(`Project config MCP server "${name}" not found.`);
-      delete doc.mcpServers[name];
-      atomicWriteJson(p, doc);
+    if (scope === "global" || scope === "project-config") {
+      const p = scope === "global" ? this.getGlobalConfigPath() : this.getProjectConfigPath(resolvedWs);
+      this.mutateJsonConfig(
+        p,
+        (doc) => {
+          if (!isPlainObject(doc.mcpServers) || !Object.prototype.hasOwnProperty.call(doc.mcpServers, name)) {
+            throw new Error(
+              `${scope === "global" ? "Global" : "Project config"} MCP server "${name}" not found.`
+            );
+          }
+          delete doc.mcpServers[name];
+          return { doc };
+        },
+        { allowCreate: false }
+      );
       return { ok: true, name, scope };
     }
     if (scope === "project-plugin") {
-      const dirName = pluginName || `${PROJECT_PLUGIN_PREFIX}${toPluginSlug(name)}`;
-      if (!dirName.startsWith(PROJECT_PLUGIN_PREFIX)) {
-        throw new Error(`Refusing to delete non-MCP-Dock plugin "${dirName}".`);
+      if (pluginName) {
+        assertSafePluginName(pluginName, { requireManagedPrefix: true });
       }
-      const dir = path.join(resolvedWs, ".agents", "plugins", dirName);
-      if (!fs.existsSync(dir)) throw new Error(`Project plugin "${dirName}" not found.`);
-      fs.rmSync(dir, { recursive: true, force: true });
-      return { ok: true, name, scope };
+      const match = this.resolveProjectPluginDir(resolvedWs, name, pluginName, { strict: true });
+      if (!match) {
+        throw new Error(`Project plugin MCP server "${name}" not found.`);
+      }
+      if (match.allKeys.length === 1 && match.allKeys[0] === name) {
+        fs.rmSync(match.pluginDir, { recursive: true, force: true });
+      } else {
+        this.mutateJsonConfig(
+          match.configPath,
+          (doc) => {
+            if (!isPlainObject(doc.mcpServers) || !Object.prototype.hasOwnProperty.call(doc.mcpServers, name)) {
+              throw new Error(`Project plugin MCP server "${name}" not found.`);
+            }
+            delete doc.mcpServers[name];
+            return { doc };
+          },
+          { allowCreate: false }
+        );
+      }
+      return { ok: true, name, scope, pluginName: match.pluginId };
     }
     throw new Error(`Unsupported scope: ${scope}`);
   }
 
-  migrateScope({ name, fromScope, toScope, workspace = "", pluginName = "", removeSource = false }) {
+  migrateScope({ name, fromScope, toScope, workspace = "", pluginName = "", removeSource = false, overwrite = false }) {
     const resolvedWs = workspace ? path.resolve(workspace) : "";
     const raw = this.readRawEntryInternal({
       name,
       scope: fromScope,
       workspace: resolvedWs,
       pluginName,
+      strict: true,
     });
     if (!raw) throw new Error(`Source MCP server "${name}" (${fromScope}) not found.`);
     if (!VALID_SCOPES.includes(toScope)) throw new Error(`Invalid target scope: ${toScope}`);
@@ -1026,6 +1645,7 @@ export class McpDockManager {
       name,
       scope: toScope,
       workspace: resolvedWs,
+      overwrite,
       transport: transport === "http" ? "http" : "stdio",
       command: raw.command,
       args: raw.args,
@@ -1066,6 +1686,7 @@ export class McpDockManager {
         scope: payload.scope,
         workspace: payload.workspace || "",
         pluginName: payload.pluginName || "",
+        strict: true,
       });
       if (!entry) throw new Error(`MCP server "${payload.name}" not found.`);
     } else {
@@ -1076,6 +1697,7 @@ export class McpDockManager {
               scope: payload.scope,
               workspace: payload.workspace || "",
               pluginName: payload.pluginName || "",
+              strict: true,
             })
           : null;
       entry = this.buildEntryObject(payload, existingRaw);
@@ -1090,10 +1712,223 @@ export class McpDockManager {
     }
     return {
       ok: false,
+      status: "unreachable",
       reachable: false,
+      authRequired: false,
+      handshakeOk: false,
+      toolsVerified: false,
       elapsedMs: Date.now() - startMs,
       error: warnings[0] || "Unknown transport configuration.",
       warnings,
+    };
+  }
+
+  validateInitializeMessage(msg, expectedId = 1) {
+    if (!isPlainObject(msg) || msg.jsonrpc !== "2.0" || msg.id !== expectedId) {
+      return {
+        ok: false,
+        error: "Response is not a valid JSON-RPC 2.0 initialize reply.",
+        rpcError: null,
+      };
+    }
+    if (msg.error !== undefined) {
+      const rpcError = isPlainObject(msg.error)
+        ? { code: msg.error.code ?? -32000, message: String(msg.error.message || "JSON-RPC error") }
+        : { code: -32000, message: String(msg.error) };
+      return {
+        ok: false,
+        error: `MCP initialize error (${rpcError.code}): ${rpcError.message}`,
+        rpcError,
+      };
+    }
+    const result = msg.result;
+    if (!isPlainObject(result)) {
+      return {
+        ok: false,
+        error: "MCP initialize response is missing a valid 'result' object.",
+        rpcError: null,
+      };
+    }
+    const hasProtocolVersion = typeof result.protocolVersion === "string" && result.protocolVersion.trim().length > 0;
+    const hasCapabilities = isPlainObject(result.capabilities);
+    const hasServerInfo =
+      isPlainObject(result.serverInfo) &&
+      typeof result.serverInfo.name === "string" &&
+      result.serverInfo.name.trim().length > 0;
+    if (!hasProtocolVersion && !hasCapabilities && !hasServerInfo) {
+      return {
+        ok: false,
+        error: "MCP initialize result lacks protocolVersion, capabilities, and serverInfo.",
+        rpcError: null,
+      };
+    }
+    return {
+      ok: true,
+      protocolVersion: hasProtocolVersion ? result.protocolVersion.trim() : null,
+      capabilities: hasCapabilities ? result.capabilities : {},
+      serverInfo: hasServerInfo
+        ? {
+            name: result.serverInfo.name.trim(),
+            version: typeof result.serverInfo.version === "string" ? result.serverInfo.version : "",
+          }
+        : null,
+    };
+  }
+
+  async readBoundedText(res, maxBytes = 512 * 1024) {
+    if (!res.body || typeof res.body.getReader !== "function") {
+      const text = await res.text();
+      if (Buffer.byteLength(text, "utf8") > maxBytes) {
+        throw new Error(`HTTP response exceeded ${maxBytes} byte probe limit.`);
+      }
+      return text;
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let total = 0;
+    let out = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try {
+            await reader.cancel();
+          } catch {}
+          throw new Error(`HTTP response exceeded ${maxBytes} byte probe limit.`);
+        }
+        out += decoder.decode(value, { stream: true });
+      }
+      out += decoder.decode();
+      return out;
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {}
+    }
+  }
+
+  async readFirstJsonRpcFromSse(res, expectedId, maxBytes = 512 * 1024) {
+    if (!res.body || typeof res.body.getReader !== "function") {
+      return { ok: false, error: "SSE response body is not readable." };
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let totalBytes = 0;
+    let buffer = "";
+
+    const extractFromFrame = (frameText) => {
+      const dataLines = [];
+      for (const rawLine of frameText.split(/\r?\n/)) {
+        if (!rawLine || rawLine.startsWith(":")) continue;
+        if (rawLine.startsWith("data:")) {
+          const val = rawLine.slice(5);
+          dataLines.push(val.startsWith(" ") ? val.slice(1) : val);
+        }
+      }
+      if (!dataLines.length) return null;
+      const payloadStr = dataLines.join("\n").trim();
+      if (!payloadStr) return null;
+      try {
+        const parsed = JSON.parse(payloadStr);
+        const candidates = Array.isArray(parsed) ? parsed : [parsed];
+        for (const msg of candidates) {
+          if (isPlainObject(msg) && msg.jsonrpc === "2.0" && msg.id === expectedId) {
+            return msg;
+          }
+        }
+      } catch {}
+      return null;
+    };
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          try {
+            await reader.cancel();
+          } catch {}
+          return { ok: false, error: `SSE stream exceeded ${maxBytes} byte limit before returning JSON-RPC id=${expectedId}.` };
+        }
+        buffer += decoder.decode(value, { stream: true });
+
+        let sepMatch;
+        while ((sepMatch = /\r?\n\r?\n/.exec(buffer)) !== null) {
+          const frame = buffer.slice(0, sepMatch.index);
+          buffer = buffer.slice(sepMatch.index + sepMatch[0].length);
+          const matched = extractFromFrame(frame);
+          if (matched) {
+            // Stop reading immediately; never block on persistent SSE streams!
+            try {
+              await reader.cancel();
+            } catch {}
+            return { ok: true, message: matched };
+          }
+        }
+      }
+
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        const matched = extractFromFrame(buffer);
+        if (matched) return { ok: true, message: matched };
+      }
+      return { ok: false, error: `SSE stream ended without a valid JSON-RPC 2.0 response (id=${expectedId}).` };
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {}
+    }
+  }
+
+  async readJsonRpcHttpResponse(res, expectedId) {
+    const rawCtype = res.headers.get("content-type") || "";
+    const ctype = rawCtype.toLowerCase();
+
+    if (ctype.includes("text/event-stream")) {
+      const sse = await this.readFirstJsonRpcFromSse(res, expectedId);
+      return { ...sse, contentType: rawCtype };
+    }
+
+    if (ctype.includes("application/json") || ctype.includes("+json")) {
+      const bodyText = await this.readBoundedText(res);
+      if (!bodyText.trim()) {
+        return { ok: false, contentType: rawCtype, error: "Endpoint returned an empty JSON body." };
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(bodyText);
+      } catch (err) {
+        return {
+          ok: false,
+          contentType: rawCtype,
+          error: `Endpoint returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+      const candidates = Array.isArray(parsed) ? parsed : [parsed];
+      const matched = candidates.find(
+        (m) => isPlainObject(m) && m.jsonrpc === "2.0" && m.id === expectedId
+      );
+      if (!matched) {
+        return {
+          ok: false,
+          contentType: rawCtype,
+          error: `JSON response is not a valid JSON-RPC 2.0 reply for id=${expectedId}.`,
+        };
+      }
+      return { ok: true, message: matched, contentType: rawCtype };
+    }
+
+    // Cancel body of non-MCP responses (e.g. text/html) promptly to free socket resources
+    try {
+      await res.body?.cancel();
+    } catch {}
+    return {
+      ok: false,
+      contentType: rawCtype,
+      error: `Non-MCP Content-Type "${rawCtype || "(none)"}"; expected application/json or text/event-stream.`,
     };
   }
 
@@ -1104,7 +1939,11 @@ export class McpDockManager {
       let stdoutBuf = "";
       let stderrBuf = "";
       let serverInfo = null;
+      let protocolVersion = null;
+      let initCapabilities = {};
+      let handshakeOk = false;
       let tools = [];
+      const extraWarnings = [...warnings];
 
       const finish = (result) => {
         if (settled) return;
@@ -1114,9 +1953,14 @@ export class McpDockManager {
           child?.kill("SIGKILL");
         } catch {}
         resolve({
+          authRequired: false,
+          handshakeOk,
+          toolsVerified: false,
+          httpStatus: null,
+          protocolVersion,
           ...result,
           elapsedMs: Date.now() - startMs,
-          warnings,
+          warnings: extraWarnings,
         });
       };
 
@@ -1130,6 +1974,7 @@ export class McpDockManager {
       } catch (err) {
         return finish({
           ok: false,
+          status: "unreachable",
           reachable: false,
           error: `Failed to spawn "${entry.command}": ${err.message}`,
         });
@@ -1138,12 +1983,15 @@ export class McpDockManager {
       const timer = setTimeout(() => {
         finish({
           ok: false,
-          reachable: Boolean(serverInfo),
+          status: handshakeOk ? "reachable_error" : "unreachable",
+          reachable: handshakeOk,
+          handshakeOk,
+          toolsVerified: false,
           serverInfo,
           toolCount: tools.length,
           tools,
-          error: serverInfo
-            ? "Connected, but tools/list timed out after 5.5s."
+          error: handshakeOk
+            ? "MCP initialize succeeded, but tools/list timed out after 5.5s."
             : `Connection timed out after 5.5s.${stderrBuf ? ` Stderr: ${redactTextSecrets(stderrBuf.slice(0, 260))}` : ""}`,
         });
       }, timeoutMs);
@@ -1151,6 +1999,7 @@ export class McpDockManager {
       child.on("error", (err) => {
         finish({
           ok: false,
+          status: "unreachable",
           reachable: false,
           error: `Spawn error for "${entry.command}": ${err.message}`,
         });
@@ -1160,7 +2009,8 @@ export class McpDockManager {
         if (!settled) {
           finish({
             ok: false,
-            reachable: false,
+            status: handshakeOk ? "reachable_error" : "unreachable",
+            reachable: handshakeOk,
             error: `Process exited early with code ${code}.${stderrBuf ? ` Stderr: ${redactTextSecrets(stderrBuf.slice(0, 300))}` : ""}`,
           });
         }
@@ -1182,8 +2032,23 @@ export class McpDockManager {
           } catch {
             continue;
           }
-          if (msg.id === 1 && msg.result) {
-            serverInfo = msg.result.serverInfo || { name: "mcp-server", version: "" };
+          if (msg.id === 1) {
+            const check = this.validateInitializeMessage(msg, 1);
+            if (!check.ok) {
+              finish({
+                ok: false,
+                status: "reachable_error",
+                reachable: true,
+                handshakeOk: false,
+                rpcError: check.rpcError,
+                error: check.error,
+              });
+              return;
+            }
+            handshakeOk = true;
+            serverInfo = check.serverInfo || { name: "mcp-server", version: "" };
+            protocolVersion = check.protocolVersion;
+            initCapabilities = check.capabilities;
             try {
               child.stdin.write(
                 JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n"
@@ -1191,25 +2056,76 @@ export class McpDockManager {
               child.stdin.write(
                 JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) + "\n"
               );
-            } catch {}
-          } else if (msg.id === 1 && msg.error) {
-            finish({
-              ok: false,
-              reachable: true,
-              error: `Initialize error: ${msg.error.message || JSON.stringify(msg.error)}`,
-            });
-          } else if (msg.id === 2) {
-            if (Array.isArray(msg.result?.tools)) {
-              tools = msg.result.tools.map((t) => t.name).filter(Boolean);
+            } catch (err) {
+              finish({
+                ok: false,
+                status: "reachable_error",
+                reachable: true,
+                handshakeOk: true,
+                serverInfo,
+                error: `Failed sending tools/list: ${err.message}`,
+              });
+              return;
             }
+          } else if (msg.id === 2) {
+            if (msg.error !== undefined) {
+              const rpcError = isPlainObject(msg.error)
+                ? { code: msg.error.code ?? -32000, message: String(msg.error.message || "JSON-RPC error") }
+                : { code: -32000, message: String(msg.error) };
+              if (rpcError.code === -32601 && !initCapabilities.tools) {
+                extraWarnings.push("Server does not advertise tools capability (tools/list returned -32601).");
+                finish({
+                  ok: true,
+                  status: "connected",
+                  reachable: true,
+                  handshakeOk: true,
+                  toolsVerified: false,
+                  transport: "stdio",
+                  serverInfo,
+                  toolCount: 0,
+                  tools: [],
+                });
+                return;
+              }
+              finish({
+                ok: false,
+                status: "reachable_error",
+                reachable: true,
+                handshakeOk: true,
+                toolsVerified: false,
+                transport: "stdio",
+                serverInfo,
+                rpcError,
+                error: `tools/list failed (${rpcError.code}): ${rpcError.message}`,
+              });
+              return;
+            }
+            if (!Array.isArray(msg.result?.tools)) {
+              finish({
+                ok: false,
+                status: "reachable_error",
+                reachable: true,
+                handshakeOk: true,
+                toolsVerified: false,
+                transport: "stdio",
+                serverInfo,
+                error: "tools/list response is missing a valid 'tools' array.",
+              });
+              return;
+            }
+            tools = msg.result.tools.map((t) => t?.name).filter(Boolean);
             finish({
               ok: true,
+              status: "connected",
               reachable: true,
+              handshakeOk: true,
+              toolsVerified: true,
               transport: "stdio",
               serverInfo,
               toolCount: tools.length,
               tools: tools.slice(0, 60),
             });
+            return;
           }
         }
       });
@@ -1223,12 +2139,17 @@ export class McpDockManager {
             params: {
               protocolVersion: "2025-03-26",
               capabilities: {},
-              clientInfo: { name: "mcp-dock-probe", version: "1.0.0" },
+              clientInfo: { name: "mcp-dock-probe", version: "1.0.2" },
             },
           }) + "\n"
         );
       } catch (err) {
-        finish({ ok: false, reachable: false, error: `Failed writing initialize: ${err.message}` });
+        finish({
+          ok: false,
+          status: "unreachable",
+          reachable: false,
+          error: `Failed writing initialize: ${err.message}`,
+        });
       }
     });
   }
@@ -1237,90 +2158,363 @@ export class McpDockManager {
     const url = String(entry.serverUrl || entry.url || "").trim();
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 6000);
+    const extraWarnings = [...warnings];
+    let sessionId = "";
+    let negotiatedVersion = "2025-03-26";
+    let handshakeOk = false;
+    let serverInfo = null;
+    let lastHttpStatus = null;
+
+    const baseHeaders = {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+      ...(entry.headers || {}),
+    };
+
     try {
-      const res = await fetch(url, {
+      // Step 1: JSON-RPC initialize
+      const initRes = await fetch(url, {
         method: "POST",
         headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json, text/event-stream",
-          ...(entry.headers || {}),
+          ...baseHeaders,
+          "MCP-Protocol-Version": negotiatedVersion,
         },
         body: JSON.stringify({
           jsonrpc: "2.0",
           id: 1,
           method: "initialize",
           params: {
-            protocolVersion: "2025-03-26",
+            protocolVersion: negotiatedVersion,
             capabilities: {},
-            clientInfo: { name: "mcp-dock-probe", version: "1.0.0" },
+            clientInfo: { name: "mcp-dock-probe", version: "1.0.2" },
           },
         }),
         signal: ctrl.signal,
       });
 
-      const elapsedMs = Date.now() - startMs;
-      if (res.status === 401 || res.status === 403) {
-        return {
-          ok: true,
-          reachable: true,
-          authRequired: true,
-          httpStatus: res.status,
-          transport: "http",
-          elapsedMs,
-          warnings,
-          note: `Endpoint reachable (HTTP ${res.status}): authentication required (OAuth sign-in in Customizations or add Authorization header).`,
-        };
-      }
-      if (!res.ok) {
+      lastHttpStatus = initRes.status;
+      if (initRes.status === 401 || initRes.status === 403) {
+        const wwwAuth = initRes.headers.get("www-authenticate") || "";
+        try {
+          await initRes.body?.cancel();
+        } catch {}
         return {
           ok: false,
+          status: "auth_required",
           reachable: true,
-          httpStatus: res.status,
+          authRequired: true,
+          handshakeOk: false,
+          toolsVerified: false,
+          httpStatus: initRes.status,
           transport: "http",
-          elapsedMs,
-          warnings,
-          error: `HTTP ${res.status} ${res.statusText}`,
+          serverInfo: null,
+          protocolVersion: null,
+          elapsedMs: Date.now() - startMs,
+          warnings: extraWarnings,
+          note: `Endpoint reachable (HTTP ${initRes.status}), but authentication is required before MCP handshake can succeed.${wwwAuth ? ` (${wwwAuth.slice(0, 120)})` : ""}`,
+          error: `Authentication required (HTTP ${initRes.status}).`,
         };
       }
 
-      const ctype = res.headers.get("content-type") || "";
-      const bodyText = await res.text();
-      let serverInfo = null;
-      if (ctype.includes("application/json")) {
+      if (!initRes.ok) {
         try {
-          const parsed = JSON.parse(bodyText);
-          serverInfo = parsed?.result?.serverInfo || null;
+          await initRes.body?.cancel();
         } catch {}
-      } else if (ctype.includes("text/event-stream")) {
-        const dataLine = bodyText.split("\n").find((l) => l.startsWith("data:"));
-        if (dataLine) {
-          try {
-            const parsed = JSON.parse(dataLine.slice(5).trim());
-            serverInfo = parsed?.result?.serverInfo || null;
-          } catch {}
-        }
+        return {
+          ok: false,
+          status: "reachable_error",
+          reachable: true,
+          authRequired: false,
+          handshakeOk: false,
+          toolsVerified: false,
+          httpStatus: initRes.status,
+          transport: "http",
+          serverInfo: null,
+          protocolVersion: null,
+          elapsedMs: Date.now() - startMs,
+          warnings: extraWarnings,
+          error: `HTTP ${initRes.status} ${initRes.statusText}`,
+        };
       }
 
+      sessionId = initRes.headers.get("mcp-session-id") || "";
+      const initRpc = await this.readJsonRpcHttpResponse(initRes, 1);
+      if (!initRpc.ok) {
+        return {
+          ok: false,
+          status: "reachable_error",
+          reachable: true,
+          authRequired: false,
+          handshakeOk: false,
+          toolsVerified: false,
+          httpStatus: initRes.status,
+          contentType: initRpc.contentType || "",
+          transport: "http",
+          serverInfo: null,
+          protocolVersion: null,
+          elapsedMs: Date.now() - startMs,
+          warnings: extraWarnings,
+          error: initRpc.error,
+        };
+      }
+
+      const initCheck = this.validateInitializeMessage(initRpc.message, 1);
+      if (!initCheck.ok) {
+        return {
+          ok: false,
+          status: "reachable_error",
+          reachable: true,
+          authRequired: false,
+          handshakeOk: false,
+          toolsVerified: false,
+          httpStatus: initRes.status,
+          contentType: initRpc.contentType || "",
+          transport: "http",
+          serverInfo: null,
+          protocolVersion: null,
+          rpcError: initCheck.rpcError,
+          elapsedMs: Date.now() - startMs,
+          warnings: extraWarnings,
+          error: initCheck.error,
+        };
+      }
+
+      handshakeOk = true;
+      serverInfo = initCheck.serverInfo;
+      if (initCheck.protocolVersion) negotiatedVersion = initCheck.protocolVersion;
+
+      const sessionHeaders = {
+        ...baseHeaders,
+        "MCP-Protocol-Version": negotiatedVersion,
+        ...(sessionId ? { "Mcp-Session-Id": sessionId } : {}),
+      };
+
+      // Step 2: notifications/initialized (best-effort; auth errors still escalate)
+      const notifyRes = await fetch(url, {
+        method: "POST",
+        headers: sessionHeaders,
+        body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+        signal: ctrl.signal,
+      });
+      try {
+        await notifyRes.body?.cancel();
+      } catch {}
+      if (notifyRes.status === 401 || notifyRes.status === 403) {
+        return {
+          ok: false,
+          status: "auth_required",
+          reachable: true,
+          authRequired: true,
+          handshakeOk: true,
+          toolsVerified: false,
+          httpStatus: notifyRes.status,
+          transport: "http",
+          serverInfo,
+          protocolVersion: initCheck.protocolVersion,
+          elapsedMs: Date.now() - startMs,
+          warnings: extraWarnings,
+          note: `MCP initialized, but notifications/initialized returned HTTP ${notifyRes.status} (authentication required).`,
+          error: `Authentication required (HTTP ${notifyRes.status}).`,
+        };
+      }
+
+      // Step 3: tools/list verification
+      const toolsRes = await fetch(url, {
+        method: "POST",
+        headers: sessionHeaders,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+        signal: ctrl.signal,
+      });
+
+      lastHttpStatus = toolsRes.status;
+      if (toolsRes.status === 401 || toolsRes.status === 403) {
+        try {
+          await toolsRes.body?.cancel();
+        } catch {}
+        return {
+          ok: false,
+          status: "auth_required",
+          reachable: true,
+          authRequired: true,
+          handshakeOk: true,
+          toolsVerified: false,
+          httpStatus: toolsRes.status,
+          transport: "http",
+          serverInfo,
+          protocolVersion: initCheck.protocolVersion,
+          elapsedMs: Date.now() - startMs,
+          warnings: extraWarnings,
+          note: `MCP initialize succeeded, but tools/list requires authentication (HTTP ${toolsRes.status}).`,
+          error: `Authentication required on tools/list (HTTP ${toolsRes.status}).`,
+        };
+      }
+
+      if (!toolsRes.ok) {
+        try {
+          await toolsRes.body?.cancel();
+        } catch {}
+        return {
+          ok: false,
+          status: "reachable_error",
+          reachable: true,
+          authRequired: false,
+          handshakeOk: true,
+          toolsVerified: false,
+          httpStatus: toolsRes.status,
+          transport: "http",
+          serverInfo,
+          protocolVersion: initCheck.protocolVersion,
+          elapsedMs: Date.now() - startMs,
+          warnings: extraWarnings,
+          error: `MCP initialize succeeded, but tools/list failed with HTTP ${toolsRes.status} ${toolsRes.statusText}.`,
+        };
+      }
+
+      const toolsRpc = await this.readJsonRpcHttpResponse(toolsRes, 2);
+      if (!toolsRpc.ok) {
+        return {
+          ok: false,
+          status: "reachable_error",
+          reachable: true,
+          authRequired: false,
+          handshakeOk: true,
+          toolsVerified: false,
+          httpStatus: toolsRes.status,
+          contentType: toolsRpc.contentType || "",
+          transport: "http",
+          serverInfo,
+          protocolVersion: initCheck.protocolVersion,
+          elapsedMs: Date.now() - startMs,
+          warnings: extraWarnings,
+          error: `MCP initialize succeeded, but tools/list response was invalid: ${toolsRpc.error}`,
+        };
+      }
+
+      const tMsg = toolsRpc.message;
+      if (tMsg.error !== undefined) {
+        const rpcError = isPlainObject(tMsg.error)
+          ? { code: tMsg.error.code ?? -32000, message: String(tMsg.error.message || "JSON-RPC error") }
+          : { code: -32000, message: String(tMsg.error) };
+        if (rpcError.code === -32601 && !initCheck.capabilities?.tools) {
+          extraWarnings.push("Server does not advertise tools capability (tools/list returned -32601).");
+          return {
+            ok: true,
+            status: "connected",
+            reachable: true,
+            authRequired: false,
+            handshakeOk: true,
+            toolsVerified: false,
+            httpStatus: initRes.status,
+            contentType: toolsRpc.contentType || "",
+            transport: "http",
+            serverInfo,
+            protocolVersion: initCheck.protocolVersion,
+            toolCount: 0,
+            tools: [],
+            elapsedMs: Date.now() - startMs,
+            warnings: extraWarnings,
+          };
+        }
+        return {
+          ok: false,
+          status: "reachable_error",
+          reachable: true,
+          authRequired: false,
+          handshakeOk: true,
+          toolsVerified: false,
+          httpStatus: toolsRes.status,
+          contentType: toolsRpc.contentType || "",
+          transport: "http",
+          serverInfo,
+          protocolVersion: initCheck.protocolVersion,
+          rpcError,
+          elapsedMs: Date.now() - startMs,
+          warnings: extraWarnings,
+          error: `MCP tools/list error (${rpcError.code}): ${rpcError.message}`,
+        };
+      }
+
+      if (!Array.isArray(tMsg.result?.tools)) {
+        return {
+          ok: false,
+          status: "reachable_error",
+          reachable: true,
+          authRequired: false,
+          handshakeOk: true,
+          toolsVerified: false,
+          httpStatus: toolsRes.status,
+          contentType: toolsRpc.contentType || "",
+          transport: "http",
+          serverInfo,
+          protocolVersion: initCheck.protocolVersion,
+          elapsedMs: Date.now() - startMs,
+          warnings: extraWarnings,
+          error: "MCP tools/list response is missing a valid 'tools' array.",
+        };
+      }
+
+      const tools = tMsg.result.tools.map((t) => t?.name).filter(Boolean);
       return {
         ok: true,
+        status: "connected",
         reachable: true,
-        httpStatus: res.status,
+        authRequired: false,
+        handshakeOk: true,
+        toolsVerified: true,
+        httpStatus: initRes.status,
+        contentType: toolsRpc.contentType || "",
         transport: "http",
         serverInfo,
-        elapsedMs,
-        warnings,
+        protocolVersion: initCheck.protocolVersion,
+        toolCount: tools.length,
+        tools: tools.slice(0, 60),
+        elapsedMs: Date.now() - startMs,
+        warnings: extraWarnings,
       };
     } catch (err) {
+      const timedOut = err?.name === "AbortError";
       return {
         ok: false,
-        reachable: false,
+        status: handshakeOk ? "reachable_error" : "unreachable",
+        reachable: handshakeOk,
+        authRequired: false,
+        handshakeOk,
+        toolsVerified: false,
+        httpStatus: lastHttpStatus,
         transport: "http",
+        serverInfo,
         elapsedMs: Date.now() - startMs,
-        warnings,
-        error: err.name === "AbortError" ? "HTTP probe timed out after 6s." : err.message,
+        warnings: extraWarnings,
+        error: timedOut
+          ? handshakeOk
+            ? "MCP initialize succeeded, but tools/list timed out after 6s."
+            : "HTTP probe timed out after 6s."
+          : err instanceof Error
+            ? err.message
+            : String(err),
       };
     } finally {
       clearTimeout(timer);
+      if (sessionId) {
+        try {
+          const closeCtrl = new AbortController();
+          const closeTimer = setTimeout(() => closeCtrl.abort(), 300);
+          try {
+            const delRes = await fetch(url, {
+              method: "DELETE",
+              headers: {
+                ...(entry.headers || {}),
+                "Mcp-Session-Id": sessionId,
+                "MCP-Protocol-Version": negotiatedVersion,
+              },
+              signal: closeCtrl.signal,
+            });
+            await delRes.body?.cancel().catch(() => {});
+          } finally {
+            clearTimeout(closeTimer);
+          }
+        } catch {}
+      }
     }
   }
 }

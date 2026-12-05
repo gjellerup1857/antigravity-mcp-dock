@@ -78,9 +78,12 @@ export const I18N = {
     reloadNotice: "已寫入設定檔！請至左側欄 Customizations → MCP Servers 點擊重新整理，或開新對話後生效。",
     savedTitle: "已儲存 MCP Server：{name}",
     importedTitle: "已成功匯入 {count} 台 MCP Server",
-    probeOkStdio: "✅ 連線成功（{ms}ms）· {server} · 偵測到 {count} 支工具",
-    probeOkHttp: "✅ Streamable HTTP 端點可達（HTTP {status}，{ms}ms）",
-    probeFail: "❌ 探測失敗（{ms}ms）：{error}",
+    probeOkStdio: "✅ MCP 握手成功（{ms}ms）· {server} · 偵測到 {count} 支工具",
+    probeOkHttp: "✅ MCP 握手成功（HTTP {status}，{ms}ms）· {server} · 偵測到 {count} 支工具",
+    probeAuthRequired: "🔐 端點可達但需要認證（HTTP {status}，{ms}ms）— 尚未完成 MCP 握手",
+    probeReachableError: "⚠️ 端點可達但非有效 MCP 回應（{ms}ms）：{error}",
+    probeFail: "❌ 無法連線（{ms}ms）：{error}",
+    configIssueTitle: "⚠️ 偵測到損壞或不可讀的設定檔（已保護原檔不覆寫，請先修復後重整）：",
     emptyServers: "尚未偵測到任何 MCP Server。點擊「+ 新增 MCP」、「貼上 JSON」，或在對話輸入 /new-mcp 立刻建立。",
     toastSaved: "已儲存 MCP「{name}」",
     toastDeleted: "已刪除 MCP「{name}」",
@@ -164,9 +167,12 @@ export const I18N = {
     reloadNotice: "Saved! Refresh MCP Servers in Customizations or start a new conversation for tools to activate.",
     savedTitle: "Saved MCP Server: {name}",
     importedTitle: "Imported {count} MCP server(s)",
-    probeOkStdio: "✅ Connected ({ms}ms) · {server} · {count} tool(s) discovered",
-    probeOkHttp: "✅ Streamable HTTP reachable (HTTP {status}, {ms}ms)",
-    probeFail: "❌ Probe failed ({ms}ms): {error}",
+    probeOkStdio: "✅ MCP handshake succeeded ({ms}ms) · {server} · {count} tool(s) discovered",
+    probeOkHttp: "✅ MCP handshake succeeded (HTTP {status}, {ms}ms) · {server} · {count} tool(s)",
+    probeAuthRequired: "🔐 Endpoint reachable, authentication required (HTTP {status}, {ms}ms) — MCP handshake not verified",
+    probeReachableError: "⚠️ Endpoint reachable, but MCP handshake failed ({ms}ms): {error}",
+    probeFail: "❌ Unreachable ({ms}ms): {error}",
+    configIssueTitle: "⚠️ Corrupted or unreadable config file(s) detected (original files preserved untouched; fix before saving):",
     emptyServers: "No MCP servers found. Click '+ New MCP', 'Paste JSON', or run /new-mcp in chat.",
     toastSaved: "Saved MCP '{name}'",
     toastDeleted: "Deleted MCP '{name}'",
@@ -315,33 +321,55 @@ export function buildSavePayloadFromForm(form, workspace) {
   };
 }
 
+export function renderConfigIssuesHtml(issues, t) {
+  if (!Array.isArray(issues) || issues.length === 0) return "";
+  const rows = issues
+    .map(
+      (i) =>
+        `<div style="margin-top:4px;font-family:var(--md-mono);font-size:11.5px;">[${escapeHtml(i.scope)}] ${escapeHtml(i.configPath)} — ${escapeHtml(i.error)}</div>`
+    )
+    .join("");
+  return `<div class="banner banner-danger" role="alert"><strong>${escapeHtml(t("configIssueTitle"))}</strong>${rows}</div>`;
+}
+
 export function renderProbeResultHtml(probe, t) {
   if (!probe) return "";
-  if (probe.ok) {
+  const status =
+    probe.status ||
+    (probe.authRequired ? "auth_required" : probe.ok ? "connected" : probe.reachable ? "reachable_error" : "unreachable");
+
+  const toolsHtml = probe.tools?.length
+    ? `<div class="tool-chips">${probe.tools
+        .slice(0, 18)
+        .map((x) => `<span class="tool-chip-ro">${escapeHtml(x)}</span>`)
+        .join("")}${probe.tools.length > 18 ? `<span class="tool-chip-ro">+${probe.tools.length - 18} more</span>` : ""}</div>`
+    : "";
+  const noteHtml = probe.note ? `<div>${escapeHtml(probe.note)}</div>` : "";
+  const warnHtml = (probe.warnings || [])
+    .map((w) => `<div style="margin-top:2px;">⚠ ${escapeHtml(w)}</div>`)
+    .join("");
+
+  if (status === "connected" && probe.ok) {
+    const serverLabel = probe.serverInfo?.name
+      ? `${probe.serverInfo.name}${probe.serverInfo.version ? ` v${probe.serverInfo.version}` : ""}`
+      : probe.transport === "http"
+        ? "Streamable HTTP MCP"
+        : "Stdio MCP";
     const headline =
       probe.transport === "stdio"
         ? t("probeOkStdio", {
             ms: probe.elapsedMs ?? 0,
-            server: probe.serverInfo?.name
-              ? `${probe.serverInfo.name}${probe.serverInfo.version ? ` v${probe.serverInfo.version}` : ""}`
-              : "Stdio MCP",
+            server: serverLabel,
             count: probe.toolCount ?? 0,
           })
-        : t("probeOkHttp", { status: probe.httpStatus ?? 200, ms: probe.elapsedMs ?? 0 });
+        : t("probeOkHttp", {
+            status: probe.httpStatus ?? 200,
+            ms: probe.elapsedMs ?? 0,
+            server: serverLabel,
+            count: probe.toolCount ?? 0,
+          });
 
-    const toolsHtml = probe.tools?.length
-      ? `<div class="tool-chips">${probe.tools
-          .slice(0, 18)
-          .map((x) => `<span class="tool-chip-ro">${escapeHtml(x)}</span>`)
-          .join("")}${probe.tools.length > 18 ? `<span class="tool-chip-ro">+${probe.tools.length - 18} more</span>` : ""}</div>`
-      : "";
-
-    const noteHtml = probe.note ? `<div>${escapeHtml(probe.note)}</div>` : "";
-    const warnHtml = (probe.warnings || [])
-      .map((w) => `<div style="margin-top:2px;">⚠ ${escapeHtml(w)}</div>`)
-      .join("");
-
-    return `<div class="banner ${probe.authRequired ? "banner-warning" : "banner-success"}">
+    return `<div class="banner banner-success">
       <strong>${escapeHtml(headline)}</strong>
       ${noteHtml}
       ${toolsHtml}
@@ -349,9 +377,23 @@ export function renderProbeResultHtml(probe, t) {
     </div>`;
   }
 
+  if (status === "auth_required") {
+    const headline = t("probeAuthRequired", {
+      status: probe.httpStatus ?? 401,
+      ms: probe.elapsedMs ?? 0,
+    });
+    return `<div class="banner banner-warning">
+      <strong>${escapeHtml(headline)}</strong>
+      ${noteHtml}
+      ${warnHtml}
+    </div>`;
+  }
+
+  const failKey = status === "reachable_error" ? "probeReachableError" : "probeFail";
   return `<div class="banner banner-danger">
-    <strong>${escapeHtml(t("probeFail", { ms: probe.elapsedMs ?? 0, error: probe.error || "Unknown error" }))}</strong>
-    ${(probe.warnings || []).map((w) => `<div>⚠ ${escapeHtml(w)}</div>`).join("")}
+    <strong>${escapeHtml(t(failKey, { ms: probe.elapsedMs ?? 0, error: probe.error || "Unknown error" }))}</strong>
+    ${noteHtml}
+    ${warnHtml}
   </div>`;
 }
 
