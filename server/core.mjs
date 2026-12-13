@@ -204,15 +204,29 @@ export function readJsonStrict(filePath, { requireMcpConfigShape = false } = {})
   };
 }
 
-export function atomicWriteText(filePath, content) {
+function ensureDir(dir, dirMode = null) {
+  fs.mkdirSync(dir, dirMode ? { recursive: true, mode: dirMode } : { recursive: true });
+  if (dirMode && process.platform !== "win32") {
+    try {
+      fs.chmodSync(dir, dirMode);
+    } catch {}
+  }
+}
+
+export function atomicWriteText(filePath, content, { mode = null, dirMode = null } = {}) {
   const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
+  ensureDir(dir, dirMode);
   const tmpPath = path.join(
     dir,
     `.${path.basename(filePath)}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`
   );
   try {
-    fs.writeFileSync(tmpPath, content, "utf8");
+    fs.writeFileSync(tmpPath, content, mode ? { encoding: "utf8", mode } : "utf8");
+    if (mode && process.platform !== "win32") {
+      try {
+        fs.chmodSync(tmpPath, mode);
+      } catch {}
+    }
     fs.renameSync(tmpPath, filePath);
   } catch (err) {
     try {
@@ -222,8 +236,8 @@ export function atomicWriteText(filePath, content) {
   }
 }
 
-export function atomicWriteJson(filePath, data) {
-  atomicWriteText(filePath, JSON.stringify(data, null, 2) + "\n");
+export function atomicWriteJson(filePath, data, opts = {}) {
+  atomicWriteText(filePath, JSON.stringify(data, null, 2) + "\n", opts);
 }
 
 export function validateServerName(raw) {
@@ -291,11 +305,132 @@ export function assertSafePluginName(pluginName, { requireManagedPrefix = false 
   return p;
 }
 
+const STDIO_PROBE_ENV_ALLOWLIST = new Set([
+  "PATH",
+  "HOME",
+  "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "SHELL",
+  "LANG",
+  "TZ",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "NODE_ENV",
+  "NO_COLOR",
+  "TERM",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "NODE_EXTRA_CA_CERTS",
+  "NVM_DIR",
+  "VOLTA_HOME",
+  "FNM_DIR",
+  "ASDF_DIR",
+  "XDG_CONFIG_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_DATA_HOME",
+  "SYSTEMROOT",
+  "SYSTEMDRIVE",
+  "WINDIR",
+  "COMSPEC",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "PROGRAMFILES",
+  "PROGRAMFILES(X86)",
+  "PATHEXT",
+]);
+
+/**
+ * Build a minimal, default-deny environment for probing untrusted Stdio MCP servers.
+ * Uses case-insensitive matching (preserving original key casing for Windows compatibility)
+ * and layers explicit user-supplied `entry.env` on top.
+ */
+export function buildSafeProbeEnv(baseEnv = process.env, explicitEnv = {}) {
+  const out = {};
+  const upperToKey = new Map();
+  if (baseEnv && typeof baseEnv === "object") {
+    for (const [k, v] of Object.entries(baseEnv)) {
+      if (typeof v !== "string") continue;
+      const upper = k.toUpperCase();
+      if (STDIO_PROBE_ENV_ALLOWLIST.has(upper) || upper.startsWith("LC_")) {
+        out[k] = v;
+        upperToKey.set(upper, k);
+      }
+    }
+  }
+  if (explicitEnv && typeof explicitEnv === "object") {
+    for (const [k, v] of Object.entries(explicitEnv)) {
+      if (v === undefined || v === null) continue;
+      const upper = k.toUpperCase();
+      const prevKey = upperToKey.get(upper);
+      if (prevKey && prevKey !== k) {
+        delete out[prevKey];
+      }
+      out[k] = String(v);
+      upperToKey.set(upper, k);
+    }
+  }
+  return out;
+}
+
+const BLOCKED_METADATA_HOSTS = new Set([
+  "metadata.google.internal",
+  "metadata.goog",
+  "metadata",
+]);
+
+/**
+ * Validate HTTP probe target URL:
+ * - Strictly requires http:// or https://
+ * - Blocks IPv4/IPv6 cloud metadata & link-local endpoints (accounting for WHATWG URL normalization)
+ * - Keeps localhost / 127.0.0.1 / ::1 allowed for local development MCP servers
+ */
+export function validateProbeHttpUrl(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  if (!s) return { ok: false, error: "Remote MCP serverUrl is required." };
+  let u;
+  try {
+    u = new URL(s);
+  } catch {
+    return { ok: false, error: `Invalid remote MCP URL: "${maskSecretUrl(s)}".` };
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    return { ok: false, error: `HTTP probe only supports http:// or https:// URLs (got "${u.protocol}").` };
+  }
+  const host = u.hostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/g, "");
+  if (!host) {
+    return { ok: false, error: "Remote MCP URL must include a valid hostname." };
+  }
+  if (
+    BLOCKED_METADATA_HOSTS.has(host) ||
+    host.endsWith(".metadata.google.internal") ||
+    /^169\.254\.\d{1,3}\.\d{1,3}$/.test(host) ||
+    /^::ffff:a9fe:[0-9a-f]{1,4}$/.test(host) ||
+    /^::ffff:169\.254\.\d{1,3}\.\d{1,3}$/.test(host) ||
+    host === "fd00:ec2::254" ||
+    /^fe[89ab][0-9a-f]:/.test(host)
+  ) {
+    return {
+      ok: false,
+      error: `Blocked probe to restricted metadata/link-local endpoint "${host}".`,
+    };
+  }
+  return { ok: true, url: u.toString() };
+}
+
 export function maskSecretUrl(rawUrl) {
   const s = String(rawUrl || "").trim();
   if (!s) return "";
+  const isProtoRelative = s.startsWith("//");
   try {
-    const u = new URL(s);
+    const u = new URL(isProtoRelative ? `https:${s}` : s);
     const hadCredentials = Boolean(u.username || u.password);
     const hadQuery = Boolean(u.search);
     u.username = "";
@@ -303,12 +438,17 @@ export function maskSecretUrl(rawUrl) {
     u.search = "";
     u.hash = "";
     let out = u.toString();
+    if (isProtoRelative && out.startsWith("https:")) {
+      out = out.slice("https:".length);
+    }
     if (hadCredentials || hadQuery) {
       out += " (query/credentials redacted)";
     }
     return out;
   } catch {
-    return s.split("?")[0];
+    const stripped = s.replace(/(\/\/)[^/@\s]+@/g, "$1");
+    const base = stripped.split(/[?#]/)[0];
+    return stripped !== s || s.includes("?") ? `${base} (query/credentials redacted)` : base;
   }
 }
 
@@ -582,13 +722,18 @@ export class McpDockManager {
   backupCorruptedFile(filePath, rawText, reason = "corrupted") {
     if (typeof rawText !== "string") return "";
     try {
+      ensureDir(this.dataDir, 0o700);
       const backupsDir = this.getBackupsDir();
-      fs.mkdirSync(backupsDir, { recursive: true });
+      ensureDir(backupsDir, 0o700);
       const base = path.basename(filePath).replace(/[^a-z0-9._-]/gi, "_");
       const hash8 = sha256Hex(rawText).slice(0, 8);
       const backupPath = path.join(backupsDir, `${base}.${reason}.${hash8}.bak`);
       if (!fs.existsSync(backupPath)) {
-        atomicWriteText(backupPath, rawText);
+        atomicWriteText(backupPath, rawText, { mode: 0o600, dirMode: 0o700 });
+      } else if (process.platform !== "win32") {
+        try {
+          fs.chmodSync(backupPath, 0o600);
+        } catch {}
       }
       // Keep the most recent 20 backup files to prevent unbounded growth
       try {
@@ -613,15 +758,16 @@ export class McpDockManager {
   }
 
   withFileLock(filePath, fn, { timeoutMs = 500, staleMs = 10000 } = {}) {
+    ensureDir(this.dataDir, 0o700);
     const locksDir = this.getLocksDir();
-    fs.mkdirSync(locksDir, { recursive: true });
+    ensureDir(locksDir, 0o700);
     const lockPath = path.join(locksDir, `${sha256Hex(path.resolve(filePath)).slice(0, 16)}.lock`);
     const deadline = Date.now() + timeoutMs;
     let acquired = false;
 
     while (!acquired) {
       try {
-        const fd = fs.openSync(lockPath, "wx");
+        const fd = fs.openSync(lockPath, "wx", 0o600);
         try {
           fs.writeFileSync(
             fd,
@@ -756,7 +902,7 @@ export class McpDockManager {
       }
 
       const serialized = JSON.stringify(nextDoc, null, 2) + "\n";
-      atomicWriteText(filePath, serialized);
+      atomicWriteText(filePath, serialized, { mode: 0o600 });
       return { value, configHash: sha256Hex(serialized) };
     });
   }
@@ -1968,7 +2114,7 @@ export class McpDockManager {
       try {
         child = spawn(entry.command, Array.isArray(entry.args) ? entry.args : [], {
           cwd: entry.cwd && fs.existsSync(entry.cwd) ? entry.cwd : undefined,
-          env: { ...process.env, ...(entry.env || {}) },
+          env: buildSafeProbeEnv(process.env, entry.env || {}),
           stdio: ["pipe", "pipe", "pipe"],
         });
       } catch (err) {
@@ -2155,10 +2301,29 @@ export class McpDockManager {
   }
 
   async probeHttpServer(entry, startMs, warnings = []) {
-    const url = String(entry.serverUrl || entry.url || "").trim();
+    const rawUrl = String(entry.serverUrl || entry.url || "").trim();
+    const extraWarnings = [...warnings];
+    const urlCheck = validateProbeHttpUrl(rawUrl);
+    if (!urlCheck.ok) {
+      return {
+        ok: false,
+        status: "unreachable",
+        reachable: false,
+        authRequired: false,
+        handshakeOk: false,
+        toolsVerified: false,
+        httpStatus: null,
+        transport: "http",
+        serverInfo: null,
+        protocolVersion: null,
+        elapsedMs: Date.now() - startMs,
+        warnings: extraWarnings,
+        error: urlCheck.error,
+      };
+    }
+    const url = urlCheck.url;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 6000);
-    const extraWarnings = [...warnings];
     let sessionId = "";
     let negotiatedVersion = "2025-03-26";
     let handshakeOk = false;
@@ -2171,10 +2336,34 @@ export class McpDockManager {
       ...(entry.headers || {}),
     };
 
+    const handleRedirectResponse = async (res, stepLabel, protoVer = null) => {
+      const loc = res.headers.get("location") || "";
+      try {
+        await res.body?.cancel();
+      } catch {}
+      const safeLoc = loc ? maskSecretUrl(loc) : "";
+      return {
+        ok: false,
+        status: "reachable_error",
+        reachable: true,
+        authRequired: false,
+        handshakeOk,
+        toolsVerified: false,
+        httpStatus: res.status,
+        transport: "http",
+        serverInfo,
+        protocolVersion: protoVer,
+        elapsedMs: Date.now() - startMs,
+        warnings: extraWarnings,
+        error: `Blocked HTTP ${res.status} redirect during ${stepLabel}${safeLoc ? ` -> ${safeLoc}` : ""}. Update the endpoint URL directly instead of relying on automatic redirects.`,
+      };
+    };
+
     try {
       // Step 1: JSON-RPC initialize
       const initRes = await fetch(url, {
         method: "POST",
+        redirect: "manual",
         headers: {
           ...baseHeaders,
           "MCP-Protocol-Version": negotiatedVersion,
@@ -2193,6 +2382,9 @@ export class McpDockManager {
       });
 
       lastHttpStatus = initRes.status;
+      if (initRes.status >= 300 && initRes.status < 400) {
+        return await handleRedirectResponse(initRes, "initialize", null);
+      }
       if (initRes.status === 401 || initRes.status === 403) {
         const wwwAuth = initRes.headers.get("www-authenticate") || "";
         try {
@@ -2289,13 +2481,18 @@ export class McpDockManager {
         ...(sessionId ? { "Mcp-Session-Id": sessionId } : {}),
       };
 
-      // Step 2: notifications/initialized (best-effort; auth errors still escalate)
+      // Step 2: notifications/initialized (best-effort; auth and redirect errors escalate)
       const notifyRes = await fetch(url, {
         method: "POST",
+        redirect: "manual",
         headers: sessionHeaders,
         body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
         signal: ctrl.signal,
       });
+      if (notifyRes.status >= 300 && notifyRes.status < 400) {
+        lastHttpStatus = notifyRes.status;
+        return await handleRedirectResponse(notifyRes, "notifications/initialized", initCheck.protocolVersion);
+      }
       try {
         await notifyRes.body?.cancel();
       } catch {}
@@ -2321,12 +2518,16 @@ export class McpDockManager {
       // Step 3: tools/list verification
       const toolsRes = await fetch(url, {
         method: "POST",
+        redirect: "manual",
         headers: sessionHeaders,
         body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
         signal: ctrl.signal,
       });
 
       lastHttpStatus = toolsRes.status;
+      if (toolsRes.status >= 300 && toolsRes.status < 400) {
+        return await handleRedirectResponse(toolsRes, "tools/list", initCheck.protocolVersion);
+      }
       if (toolsRes.status === 401 || toolsRes.status === 403) {
         try {
           await toolsRes.body?.cancel();
@@ -2502,6 +2703,7 @@ export class McpDockManager {
           try {
             const delRes = await fetch(url, {
               method: "DELETE",
+              redirect: "manual",
               headers: {
                 ...(entry.headers || {}),
                 "Mcp-Session-Id": sessionId,

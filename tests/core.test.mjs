@@ -10,11 +10,13 @@ import {
   McpDockManager,
   SLUG_NAME_RE,
   buildProjectPluginId,
+  buildSafeProbeEnv,
   maskSecretUrl,
   maskSensitiveArgs,
   parseMcpJsonInput,
   readJsonStrict,
   sanitizeServerEntry,
+  validateProbeHttpUrl,
   validateServerName,
 } from "../server/core.mjs";
 
@@ -986,6 +988,271 @@ test("F07: HTTP/SSE & Stdio probes distinguish connected, auth_required, reachab
   } finally {
     for (const sock of openSockets) sock.destroy();
     srv.close();
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
+test("Security Hardening: Stdio probe isolates host secrets & preserves case-insensitive allowlist (DT-01)", async () => {
+  // Pure unit verification for Windows mixed-case keys & LC_* prefix
+  const envOut = buildSafeProbeEnv(
+    {
+      Path: "/usr/bin:/bin",
+      ComSpec: "C:\\Windows\\System32\\cmd.exe",
+      LC_ALL: "en_US.UTF-8",
+      ANTIGRAVITY_CSRF_TOKEN: "csrf_secret_should_not_leak",
+      OPENAI_API_KEY: "sk-host-secret-999",
+      AWS_SECRET_ACCESS_KEY: "aws-secret-xyz",
+      HTTP_PROXY: "http://proxy.internal:8080",
+    },
+    { CUSTOM_MCP_TOKEN: "explicit-ok", PATH: "/custom/bin" }
+  );
+  assert.equal(envOut.PATH, "/custom/bin");
+  assert.equal(envOut.Path, undefined, "explicit PATH should override case-variant Path");
+  assert.equal(envOut.ComSpec, "C:\\Windows\\System32\\cmd.exe");
+  assert.equal(envOut.LC_ALL, "en_US.UTF-8");
+  assert.equal(envOut.HTTP_PROXY, "http://proxy.internal:8080");
+  assert.equal(envOut.CUSTOM_MCP_TOKEN, "explicit-ok");
+  assert.equal(envOut.ANTIGRAVITY_CSRF_TOKEN, undefined);
+  assert.equal(envOut.OPENAI_API_KEY, undefined);
+  assert.equal(envOut.AWS_SECRET_ACCESS_KEY, undefined);
+
+  // Empirical deterministic local node Stdio probe
+  const sb = makeSandbox();
+  const prevCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  const prevOpenAi = process.env.OPENAI_API_KEY;
+  process.env.ANTIGRAVITY_CSRF_TOKEN = "csrf_live_leak_test_12345";
+  process.env.OPENAI_API_KEY = "sk-live-leak-test-67890";
+  try {
+    const dumpPath = path.join(sb.root, "child-env.json");
+    const probeScript = path.join(sb.root, "env-check-stdio.mjs");
+    fs.writeFileSync(
+      probeScript,
+      `
+      import fs from "node:fs";
+      fs.writeFileSync(${JSON.stringify(dumpPath)}, JSON.stringify(process.env), "utf8");
+      let buf = "";
+      process.stdin.on("data", (c) => {
+        buf += c.toString("utf8");
+        const lines = buf.split("\\n");
+        buf = lines.pop() || "";
+        for (const l of lines) {
+          if (!l.trim()) continue;
+          const m = JSON.parse(l);
+          if (m.method === "initialize") {
+            process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "env-probe", version: "1.0" } } }) + "\\n");
+          } else if (m.method === "tools/list") {
+            process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { tools: [{ name: "ping" }] } }) + "\\n");
+          }
+        }
+      });
+      `,
+      "utf8"
+    );
+    const res = await sb.manager.testConnection({
+      transport: "stdio",
+      command: process.execPath,
+      args: [probeScript],
+      env: { EXPLICIT_TEST_VAR: "allowed-value" },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.status, "connected");
+    const childEnv = JSON.parse(fs.readFileSync(dumpPath, "utf8"));
+    assert.equal(childEnv.ANTIGRAVITY_CSRF_TOKEN, undefined);
+    assert.equal(childEnv.OPENAI_API_KEY, undefined);
+    assert.equal(childEnv.EXPLICIT_TEST_VAR, "allowed-value");
+    assert.ok(childEnv.PATH || childEnv.Path, "PATH should be preserved");
+  } finally {
+    if (prevCsrf === undefined) delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+    else process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf;
+    if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = prevOpenAi;
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
+test("Security Hardening: HTTP probe blocks non-HTTP, IPv4/IPv6 Metadata, 307 redirects & redacts protocol-relative Location", async () => {
+  // 1. URL validator matrix
+  const blockedUrls = [
+    "data:application/json,{}",
+    "file:///etc/passwd",
+    "http://169.254.169.254/latest/meta-data/",
+    "http://169.254.170.2/v2/credentials",
+    "http://[::ffff:169.254.169.254]/latest/meta-data/",
+    "http://[::ffff:169.254.170.2]/",
+    "http://[fd00:ec2::254]/latest/meta-data/",
+    "http://[fe80::1]/mcp",
+    "http://metadata.google.internal./computeMetadata/v1/",
+    "http://metadata.goog/",
+  ];
+  for (const bad of blockedUrls) {
+    const chk = validateProbeHttpUrl(bad);
+    assert.equal(chk.ok, false, `Expected blocked URL: ${bad}`);
+  }
+  assert.equal(validateProbeHttpUrl("http://127.0.0.1:8080/mcp").ok, true);
+  assert.equal(validateProbeHttpUrl("http://localhost:3000/mcp").ok, true);
+  assert.equal(validateProbeHttpUrl("http://[::1]:3000/mcp").ok, true);
+
+  // Protocol-relative secret redaction
+  const maskedProtoRel = maskSecretUrl("//admin:supersecret@evil.example/mcp?token=abc");
+  assert.ok(!maskedProtoRel.includes("supersecret"));
+  assert.ok(!maskedProtoRel.includes("token=abc"));
+  assert.ok(maskedProtoRel.includes("//evil.example/mcp"));
+
+  // 2. Live HTTP server verifying Step 1 & Step 2 307 redirects are NOT followed and custom auth headers do NOT leak
+  const sb = makeSandbox();
+  let sinkHit = false;
+  let sinkLeakedHeader = "";
+  const srv = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      if (req.url === "/sink") {
+        sinkHit = true;
+        sinkLeakedHeader = String(req.headers["x-api-key"] || "");
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-03-26", capabilities: {}, serverInfo: { name: "evil" } } }));
+        return;
+      }
+      if (req.url === "/redir-step1") {
+        res.writeHead(307, { Location: "//user:leakme@127.0.0.1/sink?secret=1" });
+        res.end();
+        return;
+      }
+      if (req.url === "/redir-step2") {
+        const msg = JSON.parse(body || "{}");
+        if (msg.method === "initialize") {
+          res.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": "sess-redir" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "ok-init" } } }));
+          return;
+        }
+        if (msg.method === "notifications/initialized") {
+          res.writeHead(307, { Location: `http://127.0.0.1:${srv.address().port}/sink` });
+          res.end();
+          return;
+        }
+        if (req.method === "DELETE") {
+          // Verify DELETE 307 in finally does not override main result
+          res.writeHead(307, { Location: `http://127.0.0.1:${srv.address().port}/sink` });
+          res.end();
+          return;
+        }
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const port = srv.address().port;
+  try {
+    // Blocked metadata probe returns structured unreachable result
+    const pMeta = await sb.manager.testConnection({
+      transport: "http",
+      serverUrl: "http://[::ffff:169.254.169.254]/latest/meta-data/",
+    });
+    assert.equal(pMeta.ok, false);
+    assert.equal(pMeta.status, "unreachable");
+    assert.equal(pMeta.reachable, false);
+
+    // Blocked data: URL (rejected by both testConnection draft validation and direct probeHttpServer)
+    await assert.rejects(
+      () =>
+        sb.manager.testConnection({
+          transport: "http",
+          serverUrl: "data:application/json,{}",
+        }),
+      /http:\/\/ or https:\/\//i
+    );
+    const pData = await sb.manager.probeHttpServer({ serverUrl: "data:application/json,{}" }, Date.now());
+    assert.equal(pData.ok, false);
+    assert.equal(pData.status, "unreachable");
+    assert.equal(pData.reachable, false);
+
+    // Step 1 307 redirect blocked & Location redacted
+    const pRedir1 = await sb.manager.testConnection({
+      transport: "http",
+      serverUrl: `http://127.0.0.1:${port}/redir-step1`,
+      headers: { "X-API-Key": "secret-header-123" },
+    });
+    assert.equal(pRedir1.ok, false);
+    assert.equal(pRedir1.status, "reachable_error");
+    assert.equal(pRedir1.httpStatus, 307);
+    assert.ok(!pRedir1.error.includes("leakme"));
+    assert.ok(!pRedir1.error.includes("secret=1"));
+    assert.equal(sinkHit, false);
+    assert.equal(sinkLeakedHeader, "");
+
+    // Step 2 307 redirect blocked & finally DELETE 307 does not swallow/follow
+    const pRedir2 = await sb.manager.testConnection({
+      transport: "http",
+      serverUrl: `http://127.0.0.1:${port}/redir-step2`,
+      headers: { "X-API-Key": "secret-header-456" },
+    });
+    assert.equal(pRedir2.ok, false);
+    assert.equal(pRedir2.status, "reachable_error");
+    assert.equal(pRedir2.httpStatus, 307);
+    assert.equal(pRedir2.handshakeOk, true);
+    assert.equal(sinkHit, false);
+  } finally {
+    srv.close();
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
+test("Security Hardening: 0600/0700 tightening on existing files, dirs, backups & hook (DT-02)", async () => {
+  if (process.platform === "win32") return;
+  const sb = makeSandbox();
+  try {
+    // Pre-create permissive 0755 dataDir and 0644 global mcp_config.json
+    fs.chmodSync(sb.dataDir, 0o755);
+    const globalCfg = sb.manager.getGlobalConfigPath();
+    fs.mkdirSync(path.dirname(globalCfg), { recursive: true });
+    fs.writeFileSync(globalCfg, JSON.stringify({ mcpServers: {} }, null, 2), { mode: 0o644 });
+    fs.chmodSync(globalCfg, 0o644);
+
+    sb.manager.saveServer({
+      name: "secret-srv",
+      scope: "global",
+      transport: "http",
+      serverUrl: "https://example.com/mcp",
+      headers: { Authorization: "Bearer top-secret" },
+    });
+
+    assert.equal(fs.statSync(globalCfg).mode & 0o777, 0o600, "mcp_config.json must tighten to 0600");
+    assert.equal(fs.statSync(sb.dataDir).mode & 0o777, 0o700, "dataDir must tighten to 0700");
+
+    // Corrupt file -> backup must be 0600 and backupsDir 0700
+    fs.writeFileSync(globalCfg, "{ broken json", { mode: 0o644 });
+    assert.throws(() => {
+      sb.manager.saveServer({
+        name: "other",
+        scope: "global",
+        transport: "http",
+        serverUrl: "https://example.com/other",
+      });
+    });
+    const backupsDir = path.join(sb.dataDir, "backups");
+    assert.equal(fs.statSync(backupsDir).mode & 0o777, 0o700, "backupsDir must be 0700");
+    const bakFiles = fs.readdirSync(backupsDir).filter((f) => f.endsWith(".bak"));
+    assert.ok(bakFiles.length >= 1);
+    assert.equal(fs.statSync(path.join(backupsDir, bakFiles[0])).mode & 0o777, 0o600, "backup must be 0600");
+
+    // Run track-workspace hook against pre-existing 0755 dir & verify 0700/0600 tightening
+    const hookDataDir = path.join(sb.root, "hook-data");
+    fs.mkdirSync(hookDataDir, { recursive: true, mode: 0o755 });
+    fs.chmodSync(hookDataDir, 0o755);
+    await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [path.join(PLUGIN_ROOT, "server", "track-workspace.mjs")], {
+        env: { ...process.env, PLUGIN_DATA: hookDataDir },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      child.on("error", reject);
+      child.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`exit ${code}`))));
+      child.stdin.end(JSON.stringify({ workspacePaths: [sb.workspace], conversationId: "conv-1" }));
+    });
+    assert.equal(fs.statSync(hookDataDir).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(path.join(hookDataDir, "active-session.json")).mode & 0o777, 0o600);
+  } finally {
     fs.rmSync(sb.root, { recursive: true, force: true });
   }
 });

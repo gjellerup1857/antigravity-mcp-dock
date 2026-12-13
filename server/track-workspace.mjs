@@ -8,6 +8,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import crypto from "node:crypto";
 
 async function main() {
   let raw = "";
@@ -30,10 +31,19 @@ async function main() {
     const dataDir =
       process.env.PLUGIN_DATA ||
       path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "mcp-dock");
+    let tmpPath = "";
     try {
-      fs.mkdirSync(dataDir, { recursive: true });
+      fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+      if (process.platform !== "win32") {
+        try {
+          fs.chmodSync(dataDir, 0o700);
+        } catch {}
+      }
       const outPath = path.join(dataDir, "active-session.json");
-      const tmpPath = `${outPath}.tmp-${process.pid}`;
+      tmpPath = path.join(
+        dataDir,
+        `.active-session.json.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`
+      );
       fs.writeFileSync(
         tmpPath,
         JSON.stringify(
@@ -46,10 +56,19 @@ async function main() {
           null,
           2
         ) + "\n",
-        "utf8"
+        { encoding: "utf8", mode: 0o600 }
       );
+      if (process.platform !== "win32") {
+        try {
+          fs.chmodSync(tmpPath, 0o600);
+        } catch {}
+      }
       fs.renameSync(tmpPath, outPath);
-    } catch {}
+    } catch {
+      try {
+        if (tmpPath && fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {}
+    }
   }
 
   process.stdout.write("{}\n");
